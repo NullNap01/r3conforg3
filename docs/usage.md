@@ -116,6 +116,16 @@ What it does, with guardrails:
   `setcap cap_net_raw,cap_net_admin+eip` on the binary so SYN scans work without
   root. On macOS, SYN scans require raw-socket privileges. Phase 2 requires
   Naabu when it is the selected port engine.
+- Does **not** grant **nmap** a capability by default — unlike naabu (installed
+  into a user-owned Go bin dir), nmap is usually a shared system binary, so a
+  capability on it lets any local user send raw packets. Without the capability,
+  non-root nmap falls back to a TCP **connect** scan (`-sT`) and disables OS
+  detection (`-O`) and the full UDP sweep. To let non-root nmap do SYN/`-O`/UDP,
+  either run the scan with `sudo`, or opt in once with
+  `--install-deps --setcap-nmap` (grants `cap_net_raw` on the nmap binary; prints
+  the shared-binary caveat). An `apt upgrade` of nmap **drops** the capability —
+  re-run `--install-deps --setcap-nmap` afterwards. On macOS (`setcap` is
+  Linux-only) use `sudo`.
 - Installs the **v4.13 check tools** via the system package manager: **`dig`**
   (dnsutils / bind-utils / bind-tools / bind) for the DNS/takeover checks,
   **`curl`** for the cloud-bucket checks, and **`showmount`** (nfs-common /
@@ -420,7 +430,7 @@ run log says how many entries it holds.
 | `--naabu-recheck <m>`| `auto` (default: only when phase 1 confirmed hosts up) / `on` / `off` — second naabu pass on hosts with 0 open ports. |
 | `--deep-max-groups <n>` | Cap on phase-3 nmap runs (hosts grouped by identical port set; default 32). |
 | `--scripts`          | Add default NSE scripts (`-sC`) to the deep scan. |
-| `--os`               | OS detection (`-O`) in the deep scan (needs root). |
+| `--os`               | OS detection (`-O`) in the deep scan (needs root, or nmap with `cap_net_raw` via `--install-deps --setcap-nmap`). |
 | `--nse` / `--no-nse` | Force the safe SMB discovery NSE on / off (auto when 139/445 open; on for `internal`, off for `external`). |
 | `--allow-public`     | Permit public (non-RFC1918) targets (relaxes the `internal` guard). |
 | `--allow-private`    | Permit private (RFC1918) targets (relaxes the `external` guard). |
@@ -429,12 +439,18 @@ run log says how many entries it holds.
 | `--max-retries <n>`  | Probe retransmissions (profile: internal 2, external 3). |
 | `--host-timeout <t>` | Give up on a slow host (profile: external `15m`). |
 | `--min-hostgroup <n>`| Parallel host batch size. |
+| `--nmap-stats <t>`   | Emit an nmap progress line (`About NN% done; ETC …`) into each phase log at interval `<t>` (default `30s`; `0` = off). |
 | `--dry-run`          | Preview commands for a target-based run, including Naabu's selected interface and source IP. With `-i`, exit before assessment stages. |
 | **downstream:** | |
 | `--httpx-ports all\|web` | Which open ports httpx probes. `all` (default, v4.4): every open port except those nmap identified as a non-HTTP service. `web`: only the `--web-ports` set (pre-4.4). |
 | `--web-ports <csv>`  | The common web-port set: used by `--httpx-ports web`, and to split web/non-web targets for nuclei. |
 | `--nuclei-tech on\|off` | Tech-aware nuclei templates (default **on**, see "Accuracy and efficiency (v4.4)"). |
 | `--nuclei-verify on\|off`, `--no-verify` | Re-run each critical/high finding once to confirm it (default **on**). |
+| `--nuclei-scope <s>` | What nuclei scans: `web` (default — only httpx-confirmed web services, `-type http,ssl`), `split` (web pass **plus** network templates `-type tcp,ssl,dns` on non-web open ports), or `all` (every template type against URLs + every open `host:port`; very slow on big scopes). See reference.md. |
+| `--nuclei-severity <list>` | nuclei severities (default `low,medium,high,critical`; add `info` with `info,low,medium,high,critical`). |
+| `--nuclei-auto`      | Add nuclei `-as`: pick templates from the tech detected on each site (faster, narrower coverage). |
+| `--nuclei-stall <m>` | Stop nuclei if its request counter hasn't moved for `<m>` minutes; findings so far are kept (default 20; `0` = never). |
+| `--nuclei-max-time <m>` | Hard wall-clock cap on a nuclei run, minutes (default: none). |
 | `--httpx-rl <n>`     | httpx rate limit, req/s (profile: internal 100, external 50). |
 | `--rl <n>`           | nuclei rate limit, req/s (profile: internal 50, external 25). |
 | `--conc <n>`         | nuclei template concurrency (profile: internal 10, external 8). |

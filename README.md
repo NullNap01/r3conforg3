@@ -14,6 +14,7 @@ terminal dashboard.
 | [Terminal dashboard](docs/tui.md) | Live events, keyboard controls, and troubleshooting views |
 | [Technical reference](docs/reference.md) | Stage behavior, tool roles, and limitations |
 | [Service playbook catalog](playbooks/services.json) | Common internal and external services with analyst follow-up guidance |
+| [Changelog](CHANGELOG.md) | Unreleased changes and version history |
 
 ## Quick start
 
@@ -29,6 +30,22 @@ local IP to Naabu. [Installation and usage](docs/usage.md)
 bash r3conforg3.sh --help
 bash r3conforg3_tui.sh --help
 ```
+
+First-time setup installs the tools and can grant the scanner the privileges it
+needs to run unprivileged:
+
+```bash
+sudo bash r3conforg3.sh --install-deps --setcap-nmap
+```
+
+`--install-deps` installs the dependencies and automatically grants **naabu**
+`cap_net_raw`. nmap is **not** granted a capability unless you add
+`--setcap-nmap`, because nmap is usually a shared system binary and a capability
+on it lets any local user send raw packets. Without that capability (or `sudo`),
+non-root nmap falls back to a TCP connect scan (`-sT`) and disables OS detection
+(`-O`) and the full UDP sweep. An `apt upgrade` of nmap drops the capability —
+re-run `--install-deps --setcap-nmap` afterwards. `setcap` is Linux-only; on
+macOS run the scan with `sudo`. See [Privileges](docs/reference.md) for details.
 
 To preview an external run through `eth1` on Linux, use your authorized public
 target list:

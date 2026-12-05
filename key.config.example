@@ -1,0 +1,15 @@
+# Copy to key.config beside the scripts, or set R3CONFORG3_KEY_CONFIG
+# to the path of a private copy. Set permissions to 600.
+# Uncomment the line below and paste your NIST NVD key after "=".
+# NVD_API_KEY=
+
+# The key is optional and only used when --nvd-cves is enabled.
+
+# Optional WPScan API token (free plan at wpscan.com) for --cms-scan on.
+# Without it WordPress sites are still enumerated, without vulnerability data.
+# The engine passes it to WPScan through a private option file, never on the
+# command line.
+# WPSCAN_API_TOKEN=
+
+# Subfinder uses its native provider-config.yaml.
+# Assetfinder uses its native environment variables, such as VT_API_KEY.

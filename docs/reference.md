@@ -110,10 +110,19 @@ net; add `--min-rate 1000+` to speed up large scopes.
 root the script automatically falls back to a TCP **connect** scan (`-sT`) and
 disables `-O`, printing a note (connect scans are slower and noisier). naabu's
 SYN scan needs root **or** `cap_net_raw` on the naabu binary, which
-`--install-deps` sets (`setcap cap_net_raw,cap_net_admin+eip`). Note that any
-local user who can execute that binary can then send raw packets, so keep it in
-a user-only directory. Updating naabu drops the capability; re-run
+`--install-deps` sets automatically (`setcap cap_net_raw,cap_net_admin+eip`).
+Note that any local user who can execute that binary can then send raw packets,
+so keep it in a user-only directory. Updating naabu drops the capability; re-run
 `--install-deps` afterwards.
+
+nmap is **not** granted a capability by default, because it is usually a shared
+system binary in `/usr/bin` — a capability on it would let any local user raw-scan
+with it. To let non-root nmap do SYN (`-sS`), OS detection (`-O`) and the full UDP
+sweep, opt in once with `--install-deps --setcap-nmap` (grants `cap_net_raw` on the
+nmap binary and prints the shared-binary caveat); otherwise run the scan with
+`sudo`. As with naabu, an `apt upgrade` of nmap drops the capability — re-run
+`--install-deps --setcap-nmap` afterwards. `setcap` is Linux-only; on macOS use
+`sudo`.
 
 Use `--dry-run` to print the exact command lines for all three phases (the
 selected port engine command and the phase-3 group template) without

@@ -14,6 +14,7 @@ terminal dashboard.
 | [Terminal dashboard](docs/tui.md) | Live events, keyboard controls, and troubleshooting views |
 | [Technical reference](docs/reference.md) | Stage behavior, tool roles, and limitations |
 | [Service playbook catalog](playbooks/services.json) | Common internal and external services with analyst follow-up guidance |
+| [Changelog](CHANGELOG.md) | Unreleased changes and version history |
 
 ## Quick start
 

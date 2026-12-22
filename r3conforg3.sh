@@ -59,7 +59,7 @@
 
 set -uo pipefail
 
-VERSION="4.17.1"
+VERSION="4.18.0"
 
 # Startup trace (set by r3conforg3_tui.sh, or by hand: R3CONFORG3_TRACE=/tmp/t.log).
 # Traces only the setup phase, up to the "Client:" line, so a slow or stuck
@@ -543,6 +543,92 @@ if not addresses:
     sys.exit(1)
 print(*sorted(addresses), sep="\n")
 PYEOF
+}
+
+# ---- target ownership (v4.18) ------------------------------------------------
+# owner_tokens: print "label<TAB>low-ip<TAB>high-ip" for every scope token, so
+# ownership.py can look each one up. Literal IPs/CIDRs/octet ranges use their
+# lowest and highest address; an IPv6 literal is itself; a hostname becomes one
+# line per address it resolves to (A + AAAA). Unresolvable names are skipped
+# (the scope guard already warns about them). Reads tokens on stdin.
+owner_tokens() {
+  local tok ends lo hi a
+  while IFS= read -r tok || [ -n "$tok" ]; do
+    tok="${tok%%#*}"; tok="$(printf '%s' "$tok" | tr -d '[:space:]')"
+    [ -n "$tok" ] || continue
+    ends="$(_guard_endpoints "$tok")"
+    if [ -n "$ends" ]; then
+      lo="$(printf '%s\n' "$ends" | sed -n 1p)"; hi="$(printf '%s\n' "$ends" | sed -n 2p)"
+      printf '%s\t%s\t%s\n' "$tok" "$lo" "${hi:-$lo}"
+    elif [ "${tok#*:}" != "$tok" ]; then
+      printf '%s\t%s\t%s\n' "$tok" "${tok%%/*}" "${tok%%/*}"
+    else
+      for a in $(resolve_a "$tok"; resolve_aaaa "$tok"); do
+        printf '%s\t%s\t%s\n' "$tok" "$a" "$a"
+      done
+    fi
+  done
+}
+
+run_owner_check_stage() {
+  hdr "Stage O — target ownership (registry lookup)"
+  if ! stage_should_run owner-check "$OWNER_TSV"; then
+    owner_check_summary; return 0
+  fi
+  local helper="$SCRIPT_DIR/ownership.py" toks="$SUMMARY_DIR/ownership_targets.tsv" res
+  if [ ! -r "$helper" ]; then
+    warn "Ownership check: $helper not found — skipped (copy ownership.py next to r3conforg3.sh)."
+    alert missing "Ownership check skipped: ownership.py not found."; return 0
+  fi
+  {
+    if [ "$USE_NMAP" -eq 1 ]; then
+      if [ -n "$TARGETS_FILE" ] && [ -f "$TARGETS_FILE" ]; then cat "$TARGETS_FILE"; echo; fi
+      for _tok in "${POSITIONAL[@]:-}"; do printf '%s\n' "$_tok"; done
+    else
+      imported_scope_addresses "$INPUT_XML" 2>/dev/null
+    fi
+  } | owner_tokens > "$toks"
+  if [ ! -s "$toks" ]; then
+    info "Ownership check: no target addresses to look up."; : > "$OWNER_TSV"; mark_done owner-check; return 0
+  fi
+  info "Ownership check: looking up $(count "$toks") target address(es) in the regional registries (RDAP${WHOIS_BIN:+, whois fallback}; max $OWNER_MAX lookups). The targets are not contacted."
+  [ -n "$OWNER_NAMES" ] || info "Ownership check: no --owner given — owners are listed but not compared with the client."
+  logline "=== START [$(ts)] ownership check (RDAP/whois registry lookups, no target traffic)"
+  res="$(python3 -I "$helper" lookup "$toks" "$OWNER_TSV" --owner "$OWNER_NAMES" --max "$OWNER_MAX" \
+           --cache "$SUMMARY_DIR" --timeout 10 --whois "${WHOIS_BIN:-}" 2>>"${RUN_LOG:-/dev/null}")" || {
+    warn "Ownership check failed to run (see run.log) — target ownership not verified."
+    alert fallback "Ownership check failed to run — target ownership not verified."; return 0; }
+  logline "ownership check: $res"
+  mark_done owner-check
+  owner_check_summary
+}
+
+# owner_check_summary: print the result, raise alerts, and enforce strict mode.
+owner_check_summary() {
+  [ -s "$OWNER_TSV" ] || return 0
+  local n_client n_prov n_other n_unch n_fail n_skip line
+  _oc_count() { awk -F'\t' -v c="$1" 'NR>1 && $3==c' "$OWNER_TSV" | wc -l | tr -d ' '; }
+  n_client="$(_oc_count client)"; n_prov="$(_oc_count provider)"; n_other="$(_oc_count other)"
+  n_unch="$(_oc_count unchecked)"; n_fail="$(_oc_count failed)"; n_skip="$(_oc_count skipped)"
+  ok "Ownership check: client $n_client · provider (CDN/cloud/hosting) $n_prov · other organisation $n_other · not compared $n_unch · lookup failed $n_fail · not checked $n_skip  → $OWNER_TSV"
+  if [ "$n_other" -gt 0 ]; then
+    warn "Ownership check: $n_other target address(es) are registered to another organisation — confirm authorization or remove them from scope:"
+    awk -F'\t' 'NR>1 && $3=="other" {printf "      %s (%s) → %s%s\n", $1, $2, ($6!=""?$6:$5), ($8!=""?" ["$8"]":"")}' "$OWNER_TSV" | head -10 >&2
+    alert scope "Ownership: $n_other target address(es) registered to another organisation (see ownership.tsv)."
+  fi
+  if [ "$n_prov" -gt 0 ]; then
+    warn "Ownership check: $n_prov target address(es) are in CDN/cloud/hosting provider space — confirm the client controls them:"
+    awk -F'\t' 'NR>1 && $3=="provider" {printf "      %s (%s) → %s\n", $1, $2, $4}' "$OWNER_TSV" | head -10 >&2
+    alert scope "Ownership: $n_prov target address(es) in CDN/cloud/hosting provider space (see ownership.tsv)."
+  fi
+  [ "$n_fail" -gt 0 ] && warn "Ownership check: $n_fail lookup(s) failed — those owners are not verified."
+  [ "$n_skip" -gt 0 ] && warn "Ownership check: $n_skip address(es) not checked (over --owner-max $OWNER_MAX)."
+  if [ "$OWNER_CHECK" = strict ] && [ $(( n_other + n_fail + n_skip )) -gt 0 ]; then
+    err "Ownership check (strict): $((n_other + n_fail + n_skip)) target address(es) are not confirmed as registered to \"$OWNER_NAMES\"."
+    err "Fix the scope, add the right registered name to --owner, or use --owner-check on to continue with warnings."
+    die "Refusing to scan (--owner-check strict). Details: $OWNER_TSV"
+  fi
+  return 0
 }
 
 # --- engagement run log ------------------------------------------------------
@@ -1193,6 +1279,8 @@ install_deps() {
   try_pkg "ldap utils (ldapsearch)" ldapsearch ldap-utils openldap-clients openldap openldap || true
   # dig — DNS & email hygiene + AXFR + takeover checks (v4.13).
   try_pkg "dns utils (dig)" dig dnsutils bind-utils bind-tools bind || true
+  # whois — fallback for the target-ownership check when RDAP fails (v4.18).
+  try_pkg "whois" whois whois whois whois whois || true
   # curl — used by the service checks (Docker/k8s/etcd/Elasticsearch) and the
   # cloud-bucket checks (v4.13). Almost always present; install if not.
   try_pkg "curl" curl curl curl curl curl || true
@@ -2703,6 +2791,13 @@ CONTENT_RATE=""        # --content-rate N: requests/s per directory (profile: in
 CONTENT_TIME_MIN=""    # --content-time N: per-host time limit, minutes (profile: internal 15, external 10)
 CONTENT_MAX_HOSTS=50   # --content-max-hosts N: cap on hosts brute-forced
 CONTENT_MAX_FIND=25    # per-host cap on content-discovery findings (all hits are still listed as leads)
+# v4.18 target-ownership check: who each public in-scope IP is registered to
+# (RDAP via the IANA bootstrap, whois fallback). Registries only — no packet
+# reaches the targets. Flags CDN/cloud/hosting space and other organisations.
+OWNER_CHECK=""         # --owner-check on|off|strict (profile: external on, internal off)
+OWNER_NAMES=""         # --owner "Org A,Org B": the client's registered organisation name(s)
+OWNER_MAX=100          # --owner-max N: cap on registry lookups per run
+WHOIS_BIN="${WHOIS_BIN:-}"
 CMS_SCAN=1             # --cms-scan on|off: WPScan / droopescan on httpx-fingerprinted CMS sites (ON by default; no-op when no CMS is found)
 CMS_MAX=20             # --cms-max-sites N: cap on CMS sites scanned
 CMS_AGGRESSIVE=0       # --cms-aggressive: WPScan mixed (path-probing) detection of vulnerable plugins/themes — loud
@@ -2869,6 +2964,7 @@ apply_profile() {
       UDP_MAX_RATE=""; UDP_ADD_PORTS=""; SNMP_PUBLIC_ONLY=0  # full follow-ups on a trusted LAN
       [ "$SET_NAABU_RATE" -eq 1 ] || NAABU_RATE=2000
       TLSX_C=25; TLSX_DELAY=""
+      [ -n "$OWNER_CHECK" ] || OWNER_CHECK=off          # private ranges have no public registry record
       ;;
     external)
       # Internet-facing: quieter, slower, resilient to loss; private targets are
@@ -2906,6 +3002,7 @@ apply_profile() {
       NET_CHECKS=0                                     # internal-only, always: SMB/LDAP are AD/LAN checks
       [ "$SET_NAABU_RATE" -eq 1 ] || NAABU_RATE=500    # phase-2 naabu pps: gentle over the internet (IDS/rate-limits, upstream loss)
       TLSX_C=10; TLSX_DELAY="200ms"                   # gentle TLS handshakes
+      [ -n "$OWNER_CHECK" ] || OWNER_CHECK=on           # v4.18: who owns each target IP (registry lookup only)
       ;;
     *) die "Unknown --profile '$PROFILE' (expected: internal | external)." ;;
   esac
@@ -3231,6 +3328,20 @@ Options:
                          reporting" (a matching name may belong to a third party).
       --no-bucket-checks Same as --bucket-checks off.
       --bucket-max N     Cap on candidate bucket names generated (default 120).
+      --owner-check on|off|strict  Target-ownership check (v4.18; ON external,
+                         off internal). Before any packet is sent, each public
+                         target IP (and each IP a hostname target resolves to)
+                         is looked up in the regional registries (RDAP, whois
+                         fallback) — the targets are never contacted. Flags
+                         CDN/cloud/hosting space and IPs registered to another
+                         organisation; results go to the report. strict stops
+                         the run if an IP is registered to someone other than
+                         --owner, or its owner can't be looked up.
+      --owner "NAME[,NAME]"  The client's registered organisation name(s), e.g.
+                         "Acme Ltd,ACME-NET" (case/punctuation ignored).
+                         Without it the check lists owners but can't compare.
+      --owner-max N      Cap on registry lookups per run (default 100; one
+                         lookup covers a whole registered block).
       --content-scan on|off  Content discovery (OFF by default, both profiles):
                          feroxbuster brute-forces unlinked paths on live in-scope
                          web hosts (appliance/parked hosts skipped, one host per
@@ -3297,7 +3408,8 @@ Options:
                          each nuclei group/pass, verification, report). A step
                          that was interrupted mid-way is re-run, not trusted.
       --force [stage]    Redo everything, or just one stage: nmap | httpx |
-                         gowitness | nuclei | subs | subs-web | tls | summary
+                         gowitness | nuclei | subs | subs-web | tls |
+                         owner-check | summary
                          (repeatable; subs also redoes subs-web)
       --install-deps     Install missing tools, then run (alias: --setup).
       --setcap-nmap      With --install-deps: grant nmap cap_net_raw so SYN (-sS),
@@ -3484,7 +3596,7 @@ EOF
 # (later flags win in the parser; the profile only fills knobs nobody set).
 #
 # Value-taking keys (passed as "--key value").
-CFG_VALUES=" client engagement client-name assessor scope-summary report-config input output targets interface domains domains-file profile mode web-ports rl conc bulk nuclei-stall nuclei-max-time nmap-stats nuclei-tech nuclei-verify exclude httpx-ports nuclei-scope nuclei-severity httpx-rl dl-scan dl-max-host-errors dl-max-panels js-scan js-depth js-budget js-max-sites js-max-pages js-rate-limit js-concurrency js-host-timeout js-max-files-per-host js-trufflehog-timeout crawl-to-nuclei crawl-nuclei-max crawl-nuclei-per-host crawl-nuclei-budget udp-scan net-checks udp-top-ports udp-host-timeout net-host-timeout snmp-community-file svc-checks svc-host-timeout dns-checks bucket-checks content-scan content-wordlist content-ext content-depth content-rate content-time content-max-hosts cms-scan cms-max-sites bucket-max port-engine naabu-rate naabu-retries naabu-recheck deep-max-groups timing min-rate max-rate max-retries host-timeout min-hostgroup diff template-max-age go-bin "
+CFG_VALUES=" client engagement client-name assessor scope-summary report-config input output targets interface domains domains-file profile mode web-ports rl conc bulk nuclei-stall nuclei-max-time nmap-stats nuclei-tech nuclei-verify exclude httpx-ports nuclei-scope nuclei-severity httpx-rl dl-scan dl-max-host-errors dl-max-panels js-scan js-depth js-budget js-max-sites js-max-pages js-rate-limit js-concurrency js-host-timeout js-max-files-per-host js-trufflehog-timeout crawl-to-nuclei crawl-nuclei-max crawl-nuclei-per-host crawl-nuclei-budget udp-scan net-checks udp-top-ports udp-host-timeout net-host-timeout snmp-community-file svc-checks svc-host-timeout dns-checks bucket-checks content-scan content-wordlist content-ext content-depth content-rate content-time content-max-hosts cms-scan cms-max-sites owner-check owner owner-max bucket-max port-engine naabu-rate naabu-retries naabu-recheck deep-max-groups timing min-rate max-rate max-retries host-timeout min-hostgroup diff template-max-age go-bin "
 # Keys whose value is a file to read: a relative path is resolved against the
 # config file's folder (command-line paths stay relative to where you run it).
 CFG_PATHS=" input targets exclude domains-file snmp-community-file content-wordlist report-config "
@@ -3795,6 +3907,9 @@ while [ $# -gt 0 ]; do
     --content-rate) case "${2:-}" in ''|*[!0-9]*|0) die "--content-rate needs a positive number" ;; esac; CONTENT_RATE="$2"; shift 2 ;;
     --content-time) case "${2:-}" in ''|*[!0-9]*|0) die "--content-time needs a positive number of minutes" ;; esac; CONTENT_TIME_MIN="$2"; shift 2 ;;
     --content-max-hosts) case "${2:-}" in ''|*[!0-9]*) die "--content-max-hosts needs a number" ;; esac; CONTENT_MAX_HOSTS="$2"; shift 2 ;;
+    --owner-check)  case "${2:-}" in on|off|strict) OWNER_CHECK="$2" ;; *) die "--owner-check must be on, off or strict" ;; esac; shift 2 ;;
+    --owner)        OWNER_NAMES="${2:-}"; [ -n "$OWNER_NAMES" ] || die "--owner needs the client's organisation name(s), comma-separated"; shift 2 ;;
+    --owner-max)    case "${2:-}" in ''|*[!0-9]*) die "--owner-max needs a number" ;; esac; OWNER_MAX="$2"; shift 2 ;;
     --cms-scan)     case "${2:-}" in on) CMS_SCAN=1 ;; off) CMS_SCAN=0 ;; *) die "--cms-scan must be on or off" ;; esac; shift 2 ;;
     --cms-max-sites) case "${2:-}" in ''|*[!0-9]*) die "--cms-max-sites needs a number" ;; esac; CMS_MAX="$2"; shift 2 ;;
     --cms-aggressive) CMS_AGGRESSIVE=1; shift ;;
@@ -3821,7 +3936,7 @@ while [ $# -gt 0 ]; do
     --no-nvd-cves)   NVD_CVES=0; shift ;;
     --force)
       case "${2:-}" in
-        nmap|parse|httpx|gowitness|nuclei|subs|subs-web|tls|content-scan|cms-scan|summary|all)
+        nmap|parse|httpx|gowitness|nuclei|subs|subs-web|tls|content-scan|cms-scan|owner-check|summary|all)
           FORCE_STAGES="$FORCE_STAGES ${2}"; shift 2 ;;
         *) FORCE_STAGES="all"; shift ;;
       esac ;;
@@ -3869,6 +3984,9 @@ done
 # Fill profile-controlled defaults for any knob the user didn't set explicitly.
 # (Dies on an unknown --profile.) Internal keeps current behavior.
 apply_profile
+if [ "$OWNER_CHECK" = strict ] && [ -z "$OWNER_NAMES" ]; then
+  die "--owner-check strict needs --owner \"<client organisation name>\" to compare each registration against."
+fi
 # stealth: gentler TLS handshakes too (tlsx is profile-set, not a flag). Only
 # ever lowers: the external profile's 200ms delay is kept, never shortened.
 if [ "$MODE" = stealth ]; then
@@ -3906,6 +4024,9 @@ if [ "$SHOW_PLAN" -eq 1 ]; then
   [ "${#DOMAINS[@]}" -gt 0 ] && echo "  domains : ${DOMAINS[*]}"
   echo "  stages:"
   printf '    %s  subdomain discovery (subfinder/assetfinder/dnsx)%s\n' "$(_on "${SUBS_ENABLED:-0}")" "$([ "${SUBS_ENABLED:-0}" -eq 1 ] || echo ' — external + --domains only')"
+  _oc=0; [ "$OWNER_CHECK" != off ] && _oc=1
+  printf '    %s  target ownership check (registry lookup%s%s)\n' "$(_on $_oc)" \
+    "$([ -n "$OWNER_NAMES" ] && printf ', owner: %s' "$OWNER_NAMES")" "$([ "$OWNER_CHECK" = strict ] && echo ', strict: stops on a mismatch')"
   _hd=0; [ "$NMAP_PN" -eq 0 ] && _hd=1
   printf '    %s  host discovery (nmap -sn)%s\n' "$(_on $_hd)" "$([ $_hd -eq 1 ] || echo ' — -Pn')"
   printf '    ON   port scan (%s): %s, %s pps\n' "$PORT_ENGINE" "$([ "$TCP_ALL" -eq 1 ] && echo 'all 65535 TCP' || echo 'top 1000 TCP')" "${NAABU_RATE:-?}"
@@ -4139,6 +4260,7 @@ JS_CRAWL_DIR="$JS_DIR/crawl"
 JS_FILES_DIR="$JS_DIR/jsfiles"
 JS_CLUSTERS="$JS_DIR/clusters.tsv"
 JS_ENDPOINTS="$JS_DIR/endpoints.txt"
+OWNER_TSV="$SUMMARY_DIR/ownership.tsv"     # v4.18 target-ownership results
 JS_URLS_TSV="$JS_DIR/jsurls.tsv"
 JS_FILEMAP="$JS_DIR/filemap.tsv"
 JS_TH_JSON="$JS_DIR/trufflehog.json"
@@ -4269,6 +4391,7 @@ TRUFFLEHOG_BIN="$(resolve_bin "$TRUFFLEHOG_BIN" trufflehog || true)"
 NXC_BIN="$(resolve_nxc_bin || true)"    # venv/pipx-aware (Python tool kept isolated)
 # v4.13 optional tools (each relevant check auto-skips if its tool is missing).
 DIG_BIN="$(resolve_bin "$DIG_BIN" dig || true)"
+WHOIS_BIN="$(resolve_bin "$WHOIS_BIN" whois || true)"   # v4.18 ownership-check fallback
 CURL_BIN="$(resolve_bin "$CURL_BIN" curl || true)"
 SHOWMOUNT_BIN="$(resolve_bin "$SHOWMOUNT_BIN" showmount || true)"
 ONESIXTYONE_BIN="$(resolve_bin "$ONESIXTYONE_BIN" onesixtyone || true)"
@@ -4343,7 +4466,7 @@ nmap_has_caps() {
 # scan time) and for the REPORT_FEAT env passed to the report writer.
 feat_string() {
   printf '%s' \
-"gowitness=$([ "$SKIP_GOWITNESS" -eq 1 ] && echo off || echo on);nuclei=$([ "$SKIP_NUCLEI" -eq 1 ] && echo off || echo on);default-login=$([ "$DEFAULT_LOGIN" -eq 1 ] && echo on || echo off);js-sweep=$([ "$JS_SCAN" -eq 1 ] && echo on || echo off);crawl-nuclei=$([ "$CRAWL_TO_NUCLEI" -eq 1 ] && echo on || echo off);udp-scan=$([ "$UDP_SCAN" -eq 1 ] && echo on || echo off);net-checks=$([ "$NET_CHECKS" -eq 1 ] && echo on || echo off);svc-checks=$([ "$SVC_CHECKS" -eq 1 ] && echo on || echo off);dns-checks=$([ "$DNS_CHECKS" -eq 1 ] && [ "$PROFILE" = external ] && [ "${#DOMAINS[@]}" -gt 0 ] && echo on || echo off);bucket-checks=$([ "$BUCKET_CHECKS" -eq 1 ] && [ "$PROFILE" = external ] && [ "${#DOMAINS[@]}" -gt 0 ] && echo on || echo off);tls=$([ "$SKIP_TLS" -eq 1 ] && echo off || echo on);subdomains=$([ "$SUBS_ENABLED" = "1" ] && echo on || echo off);content-scan=$([ "$CONTENT_SCAN" -eq 1 ] && echo on || echo off);cms-scan=$([ "$CMS_SCAN" -eq 1 ] && echo on || echo off)"
+"gowitness=$([ "$SKIP_GOWITNESS" -eq 1 ] && echo off || echo on);nuclei=$([ "$SKIP_NUCLEI" -eq 1 ] && echo off || echo on);default-login=$([ "$DEFAULT_LOGIN" -eq 1 ] && echo on || echo off);js-sweep=$([ "$JS_SCAN" -eq 1 ] && echo on || echo off);crawl-nuclei=$([ "$CRAWL_TO_NUCLEI" -eq 1 ] && echo on || echo off);udp-scan=$([ "$UDP_SCAN" -eq 1 ] && echo on || echo off);net-checks=$([ "$NET_CHECKS" -eq 1 ] && echo on || echo off);svc-checks=$([ "$SVC_CHECKS" -eq 1 ] && echo on || echo off);dns-checks=$([ "$DNS_CHECKS" -eq 1 ] && [ "$PROFILE" = external ] && [ "${#DOMAINS[@]}" -gt 0 ] && echo on || echo off);bucket-checks=$([ "$BUCKET_CHECKS" -eq 1 ] && [ "$PROFILE" = external ] && [ "${#DOMAINS[@]}" -gt 0 ] && echo on || echo off);tls=$([ "$SKIP_TLS" -eq 1 ] && echo off || echo on);subdomains=$([ "$SUBS_ENABLED" = "1" ] && echo on || echo off);content-scan=$([ "$CONTENT_SCAN" -eq 1 ] && echo on || echo off);cms-scan=$([ "$CMS_SCAN" -eq 1 ] && echo on || echo off);owner-check=$OWNER_CHECK"
 }
 
 # Persist scan-time coverage facts to summary/coverage.json so a later
@@ -4512,6 +4635,14 @@ if [ ! -s "$ACTIVITY_LOG" ]; then
 fi
 info "Context: profile=$PROFILE mode=$MODE src_ip=$SRC_IP engagement=$(printf '%s' "${ENGAGEMENT:-$CLIENT_SAFE}" | tr ' ' '_') port_engine=$PORT_ENGINE root=$([ "$(id -u 2>/dev/null)" = 0 ] && echo yes || echo no) scan_interface=$(printf '%s' "${SCAN_INTERFACE:-unknown}" | tr '[:space:]' '_')"
 [ "${SKIP_NUCLEI:-0}" -eq 1 ] || nuclei_template_age_check
+
+# =============================================================================
+#  STAGE O — target ownership (v4.18). Registry lookups only; runs before any
+#  packet is sent so a scope mistake is caught before the scan starts.
+# =============================================================================
+if [ "$OWNER_CHECK" != off ] && [ "$DRY_RUN" -ne 1 ]; then
+  run_owner_check_stage
+fi
 
 # =============================================================================
 #  STAGE S — passive subdomain enumeration (external profile + --domains only)
@@ -7809,6 +7940,8 @@ else
   REPORT_BUCKET_BASES="$BUCKET_DIR/bases.txt" \
   REPORT_CONTENT_HITS="$CONTENT_HITS" \
   REPORT_CMS_INVENTORY="$CMS_INVENTORY" \
+  REPORT_OWNERSHIP="$OWNER_TSV" \
+  REPORT_OWNER_NAMES="$OWNER_NAMES" \
   REPORT_NMAP_PRIV="$NMAP_PRIV" \
   REPORT_NMAP_PRIV_SRC="$NMAP_PRIV_SRC" \
   REPORT_NMAP_SCANTYPE="$NMAP_SCANTYPE" \

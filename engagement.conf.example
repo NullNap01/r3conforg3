@@ -45,6 +45,9 @@ targets     = scope.txt             # file: one IP / CIDR / hostname per line
 # allow-public    = on              # internal profile: permit public targets
 # allow-private   = on              # external profile: permit RFC1918 targets
 
+# owner           = Acme Ltd, ACME-NET   # client's registered org name(s): target-ownership check compares against it
+# owner-check     = strict          # stop before scanning if a target IP is registered to someone else
+
 # ---- turn a default stage off -----------------------------------------------
 # udp-scan        = off
 # js-scan         = off

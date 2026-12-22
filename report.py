@@ -410,6 +410,9 @@ def build_method():
         steps.append(("CMS deep scan", "sites httpx fingerprinted as WordPress or Drupal were enumerated with a dedicated scanner (WPScan, droopescan) for core version, plugins/modules, themes and users; WPScan vulnerability data was used when an API token was configured. Known vulnerabilities are version-based matches to verify. No password attacks. Other CMS and app frameworks httpx fingerprints (Joomla, Craft, Magento, and the like) have no dedicated deep scanner here and are instead covered by the technology-aware nuclei template pass."))
     if on("tls"):
         steps.append(("TLS & security headers", "tlsx and the already-fetched response headers were checked for weak TLS, certificate and header hygiene issues. Passive."))
+    _own_f = E("REPORT_OWNERSHIP", "")
+    if _own_f and os.path.isfile(_own_f) and os.path.getsize(_own_f) > 0 and sum(1 for _ in open(_own_f, encoding="utf-8", errors="replace")) > 1:
+        steps.append(("Target ownership", "before any packet was sent, each public target address was looked up in the regional internet registries (RDAP via the IANA bootstrap, whois as fallback) and classified as the client's, CDN/cloud/hosting space, or another organisation's. Registry queries only; the targets were not contacted."))
     if on("subdomains"):
         steps.append(("Subdomain discovery", "passive enumeration of the seed domain(s); only subdomains resolving into scope were web-scanned. Out-of-scope names were never contacted beyond DNS."))
     steps.append(("Reporting", "findings were de-duplicated to a stable fingerprint (rule + host + path/params), bundled with their evidence (request/response, matcher output, screenshot), and compared against the previous run for this client (New / Still observed / No longer observed)."))
@@ -518,6 +521,33 @@ leads = {
 }
 leads_have = bool(leads["panels"] or leads["endpoints"] or leads["buckets"]
                   or leads["content"] or leads["cms"])
+
+# ---- target ownership (v4.18) -------------------------------------------
+# ownership.tsv: target, ip, class, provider, netname, org, range, country,
+# source, note (header row first). Registry lookups made before the scan.
+OWN_CLASS = {"client": "Client", "provider": "CDN / cloud / hosting", "other": "Other organisation",
+             "unchecked": "Not compared", "failed": "Lookup failed", "private": "Private",
+             "skipped": "Not checked"}
+OWN_ORDER = ["other", "provider", "failed", "skipped", "unchecked", "client", "private"]
+own_rows = [r for r in _read_tsv(E("REPORT_OWNERSHIP", ""), 10) if r[0] != "target" and r[2] in OWN_CLASS]
+own_rows.sort(key=lambda r: (OWN_ORDER.index(r[2]), r[0], r[1]))
+own_n = {c: sum(1 for r in own_rows if r[2] == c) for c in OWN_CLASS}
+own_names = E("REPORT_OWNER_NAMES", "")
+own_flagged = own_n["other"] + own_n["provider"] + own_n["failed"] + own_n["skipped"]
+OWN_INTRO = ("Before scanning, each public target address was looked up in the regional internet registries "
+             "(RDAP, whois fallback) to see who it is registered to. The targets themselves were not contacted. "
+             + ("Registrations were compared with the client name(s) given: %s. " % own_names if own_names else
+                "No client organisation name was given, so owners are listed but not compared. ")
+             + "An address in CDN, cloud or hosting space can still be the client's (for example a cloud server they rent), "
+               "but other customers may share it, so it should be confirmed before testing goes further. "
+               "An address registered to another organisation usually means a scope mistake or a stale DNS record.")
+def _own_who(r):
+    return r[5] or r[4] or ""
+if own_rows:
+    _parts = ["%d %s" % (own_n[c], OWN_CLASS[c].lower()) for c in OWN_ORDER if own_n[c]]
+    coverage_notes.append(("Target ownership",
+        "%s%s." % (", ".join(_parts),
+                   " — see Target ownership" if own_flagged else "")))
 
 # ---- subdomain discovery (external profile + --domains) -----------------
 subs_on = E("REPORT_SUBS_ENABLED", "0") == "1"
@@ -823,6 +853,24 @@ if notable:
     w("|---|---|---|---|")
     for addr, port, label, desc in notable:
         w("| %s | %s | %s | %s |" % (addr, port, md_escape(label), md_escape(desc)))
+    w("")
+
+if own_rows:
+    w("## Target ownership")
+    w("")
+    w(md_escape(OWN_INTRO))
+    w("")
+    w("Summary: " + ", ".join("**%s** %d" % (OWN_CLASS[c], own_n[c]) for c in OWN_ORDER if own_n[c]) + ".")
+    w("")
+    w("| Target | Address | Result | Registered to | Network | Country | Note |")
+    w("|---|---|---|---|---|---|---|")
+    for r in own_rows[:300]:
+        w("| %s | %s | %s | %s | %s | %s | %s |" % (md_escape(r[0]), md_escape(r[1]),
+          md_escape(OWN_CLASS[r[2]] + (" (%s)" % r[3] if r[3] else "")), md_escape(_own_who(r)),
+          md_escape(r[6] or r[4]), md_escape(r[7]), md_escape(r[9])))
+    if len(own_rows) > 300:
+        w("")
+        w("_%d more row(s) in `ownership.tsv`._" % (len(own_rows) - 300))
     w("")
 
 if subs_on:
@@ -1400,6 +1448,21 @@ if notable:
     for addr, port, label, desc in notable:
         a("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (h(addr), h(port), h(label), h(desc)))
     a("</table>")
+
+if own_rows:
+    a("<h2>Target ownership</h2>")
+    a("<p class='muted'>%s</p>" % h(OWN_INTRO))
+    a("<p>Summary: %s.</p>" % ", ".join("<b>%s</b> %d" % (h(OWN_CLASS[c]), own_n[c]) for c in OWN_ORDER if own_n[c]))
+    a("<table><tr><th>Target</th><th>Address</th><th>Result</th><th>Registered to</th><th>Network</th><th>Country</th><th>Note</th></tr>")
+    for r in own_rows[:300]:
+        _style = " style='color:#b42318;font-weight:600'" if r[2] in ("other", "failed") else (
+                 " style='color:#b54708;font-weight:600'" if r[2] in ("provider", "skipped") else "")
+        a("<tr><td>%s</td><td>%s</td><td%s>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+          h(r[0]), h(r[1]), _style, h(OWN_CLASS[r[2]] + (" (%s)" % r[3] if r[3] else "")), h(_own_who(r)),
+          h(r[6] or r[4]), h(r[7]), h(r[9])))
+    a("</table>")
+    if len(own_rows) > 300:
+        a("<p class='muted'>%d more row(s) in <code>ownership.tsv</code>.</p>" % (len(own_rows) - 300))
 
 if subs_on:
     a("<h2>Subdomain discovery (external)</h2>")

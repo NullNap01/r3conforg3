@@ -222,6 +222,7 @@ to an internet-facing posture. Most explicit flags override profile defaults. Ex
 | **CMS deep scan (`--cms-scan off` to disable)** | **ON** *(only when httpx fingerprints a CMS)* | **ON** *(only when httpx fingerprints a CMS; WPScan throttled 200 ms/request)* |
 | **nuclei safety excludes** | fuzz/dos/intrusive/brute/oast, `-ni`, `-dast=false` | *same* (never relaxed) |
 | **Passive subdomain discovery** | Off | Available when `--domains` is supplied |
+| **Target ownership check (`--owner-check`)** | off *(private ranges have no registry record)* | **ON** *(registry lookup before the scan; add `--owner "<client org>"` to compare)* |
 
 The active profile is printed prominently at the start of every run, recorded
 in `run.log` (with the effective settings), and shown at the top of the report.
@@ -605,7 +606,7 @@ run log says how many entries it holds.
 | `--diff <ts>` / `--no-diff` | Compare with this earlier run of the client (default: the newest earlier run) / don't compare |
 | **run control:** | |
 | `--resume`           | Reuse the latest run folders for this client and skip finished stages. |
-| `--force [stage]`    | Redo everything, or one stage: `nmap`\|`httpx`\|`gowitness`\|`nuclei`\|`subs`\|`tls`\|`summary` (repeatable). |
+| `--force [stage]`    | Redo everything, or one stage: `nmap`\|`httpx`\|`gowitness`\|`nuclei`\|`subs`\|`subs-web`\|`tls`\|`content-scan`\|`cms-scan`\|`owner-check`\|`summary` (repeatable). |
 | **setup:** | |
 | `--install-deps`     | Install missing tools (nmap + Go via apt, then httpx + gowitness + nuclei + tlsx via `go install`), then run. Alias: `--setup`. Can be used alone to just set up. See above. |
 | `--setcap-nmap`      | With `--install-deps`: grant nmap `cap_net_raw` so SYN (`-sS`), OS detection (`-O`) and a full UDP sweep work **without root** (mirrors what the installer already does for naabu). Opt-in; off by default. nmap is usually a shared system binary, so any local user could then raw-scan with it, and an nmap apt-upgrade drops the capability (re-run to re-apply). |
@@ -679,5 +680,33 @@ legacy-erp.osk.local   # name: also resolved, its IPs excluded too
 The file takes IPs, CIDRs, hostnames and `*.domain` (or `.domain`) entries, one
 per line, with `#` comments; Windows line endings are fine. Invalid lines are
 reported and ignored.
+
+### Target ownership check (`--owner-check`, v4.18)
+
+On the external profile, the tool first checks who each target IP is registered
+to, before any packet is sent. It asks the regional internet registries (RDAP,
+with `whois` as fallback); the targets are never contacted.
+
+```bash
+bash r3conforg3.sh -c acme --profile external --targets ips.txt --owner "Acme Ltd,ACME-NET"
+bash r3conforg3.sh -c acme --profile external --targets ips.txt --owner "Acme Ltd" --owner-check strict
+```
+
+- **`--owner`** is the client's organisation name as it appears in the
+  registry (check one known IP with `whois` to see it). Several names can be
+  given, comma-separated; case and punctuation are ignored. Without it, owners
+  are listed but not compared.
+- Each address is reported as **client**, **CDN / cloud / hosting**,
+  **other organisation**, **not compared**, **lookup failed** or **private**.
+  A cloud address can still be the client's (a server they rent), but other
+  customers may share it, so confirm it. An address registered to another
+  organisation usually means a scope typo or a stale DNS record.
+- By default the result is a warning plus a **Target ownership** section in
+  the report; nothing is dropped from scope. **`--owner-check strict`** stops the
+  run before scanning if any address is registered to another organisation,
+  could not be looked up, or was over the `--owner-max` cap (default 100 lookups;
+  one lookup covers a whole registered block).
+- `--owner-check off` skips it; `--owner-check on` turns it on for the internal
+  profile (only public addresses are looked up). Results: `<summary>/ownership.tsv`.
 
 For credential use, crawler behavior, and stage-specific limitations, see the [technical reference](reference.md#cautions). For `key.config` and NVD, see [reporting](reporting.md#optional-online-cve-correlation).

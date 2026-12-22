@@ -9,6 +9,12 @@ Use the client report for the engagement summary and the stage index to review s
 **The consolidated report (Stage 5).** After the tools run, the script builds a
 client report in `<outdir>/<client>_<ts>/<client>_summary_<ts>/`:
 
+- **Target ownership** (v4.18, external profile by default): the report lists who
+  each target address is registered to, from a registry lookup made before the
+  scan, with addresses in CDN/cloud/hosting space or registered to another
+  organisation listed first. The executive summary carries a one-line count.
+  The raw result is `ownership.tsv`.
+
 - `stages/analyst-queue.md` and `stages/analyst-queue.csv` — a service playbook
   queue built from saved Nmap and UDP evidence. It groups endpoints into
   **Validate**, **Review**, and **Remediate** without changing findings totals.
@@ -244,6 +250,7 @@ timestamp (`<ts>` = `YYYYmmdd_HHMMSS`):
   <client>_summary_<ts>/     report.md, report.html, report-logo.png,
                              run.log, manifest.txt, scanner-source.tsv,
                              run-outcome.json (early exits),
+                             ownership.tsv (v4.18 target-ownership check),
                              diff.md, diff.json, facts.json, stages/,
                              exports/ (hosts, services, web, findings, checks,
                              changes .csv + <client>_<ts>.xlsx)

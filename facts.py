@@ -152,7 +152,7 @@ def nuclei_files(nd):
         not os.path.isfile(nj) or os.stat(rv).st_mtime_ns >= os.stat(nj).st_mtime_ns)
     main = [rv] if review_current else []
     if not main:
-        main = [nj] if os.path.isfile(nj) else sorted(x for x in glob.glob(os.path.join(nd, "nuclei_*.jsonl")) if not x.endswith("_subs.jsonl") and not x.endswith("_dl.jsonl") and not x.endswith("_crawl.jsonl") and not x.endswith("_content.jsonl") and not x.endswith("_cms.jsonl"))
+        main = [nj] if os.path.isfile(nj) else sorted(x for x in glob.glob(os.path.join(nd, "nuclei_*.jsonl")) if not x.endswith("_subs.jsonl") and not x.endswith("_review.jsonl") and not x.endswith("_dl.jsonl") and not x.endswith("_crawl.jsonl") and not x.endswith("_content.jsonl") and not x.endswith("_cms.jsonl"))
     # net-check findings: nuclei_netcheck.jsonl since v4.16.1; older runs wrote
     # them to nuclei_net.jsonl (which is also the nuclei "net" pass), read only then.
     netf = "nuclei_netcheck.jsonl" if os.path.isfile(os.path.join(nd, "nuclei_netcheck.jsonl")) else "nuclei_net.jsonl"
@@ -160,7 +160,13 @@ def nuclei_files(nd):
         p = os.path.join(nd, extra)
         if os.path.isfile(p) and os.path.getsize(p) > 0 and p not in main:
             main.append(p)
-    subs = [x for x in [os.path.join(nd, "nuclei_subs.jsonl")] if os.path.isfile(x)]
+    # v4.17.1: the subdomain pass has its own review (verdicts) — prefer it
+    # when it is at least as new as the raw subdomain findings.
+    sj, sr = os.path.join(nd, "nuclei_subs.jsonl"), os.path.join(nd, "nuclei_subs_review.jsonl")
+    if os.path.isfile(sr) and os.path.getsize(sr) > 0 and (not os.path.isfile(sj) or os.stat(sr).st_mtime_ns >= os.stat(sj).st_mtime_ns):
+        subs = [sr]
+    else:
+        subs = [x for x in [sj] if os.path.isfile(x)]
     return main, subs
 
 # ---- v4.16 IP <-> hostname aliasing --------------------------------------

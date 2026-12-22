@@ -70,6 +70,10 @@ tui_help() {
   cat <<EOF
 R3conForg3 TUI (r3conforg3_tui.sh) v${TUI_VERSION} — split-pane TUI for r3conforg3.sh
 
+Config file: r3conforg3_tui.sh acme.conf [--mode quick|standard|thorough|stealth]
+  The config is read by the engine's own parser (see the engine --help). In
+  thorough mode the TUI asks before content discovery starts.
+
 TUI options (everything else is passed to the engine unchanged):
   --no-tui, --plain   Plain log output, no TUI (also automatic when stdout
                       is not a terminal, e.g. piped to tee or a file)
@@ -107,6 +111,44 @@ NVD: --nvd-cves is passed to the engine and is off by default. An optional
 -------------------------------------------------------------------------------
 EOF
 }
+
+# ---- engagement config file (engine v4.17) ----------------------------------
+# A config file (--config <f>, or a bare *.conf first argument) is expanded by
+# the ENGINE's own parser, so the dashboard and the engine always agree on the
+# profile, domains and mode. The expanded flags replace "$@" below.
+_cfg=0
+case "${1:-}" in -*) : ;; *.conf|*.cfg) [ -f "$1" ] && _cfg=1 ;; esac
+_prev=""
+for _a in "$@"; do
+  [ "$_a" = --config ] && _cfg=1
+  [ "$_prev" = --engine ] && ENGINE="$_a"
+  _prev="$_a"
+done
+if [ "$_cfg" -eq 1 ]; then
+  [ -f "$ENGINE" ] || tui_die "Engine not found: $ENGINE"
+  _xf="$(mktemp "${TMPDIR:-/tmp}/r3cfg.XXXXXX")" || tui_die "mktemp failed"
+  if ! bash "$ENGINE" "$@" --expand-config > "$_xf"; then rm -f "$_xf"; exit 1; fi
+  _x=()
+  while IFS= read -r -d '' _a; do _x+=("$_a"); done < "$_xf"
+  rm -f "$_xf"
+  set -- ${_x[@]+"${_x[@]}"}
+fi
+unset _cfg _prev _a _x _xf
+
+# thorough mode asks before content discovery. The engine runs detached from
+# the terminal under the dashboard, so ask here and pass the answer on.
+_mode=""; _cs=0; _dry=0; _prev=""
+for _a in "$@"; do
+  [ "$_prev" = --mode ] && _mode="$_a"
+  case "$_a" in --content-scan) _cs=1 ;; --dry-run|--show-plan|-h|--help) _dry=1 ;; esac
+  _prev="$_a"
+done
+if [ "$_mode" = thorough ] && [ "$_cs" -eq 0 ] && [ "$_dry" -eq 0 ] && [ -t 0 ]; then
+  printf '[?] thorough mode includes content discovery (feroxbuster): a directory brute-force,\n    thousands of requests per web host, clearly visible in the client'"'"'s logs.\n    Run it in this scan? [y/N] '
+  _ans=""; read -r _ans || _ans=""
+  case "$_ans" in y|Y|yes|YES|Yes) set -- "$@" --content-scan on ;; *) set -- "$@" --content-scan off ;; esac
+fi
+unset _mode _cs _dry _prev _a _ans
 
 # ---- split our flags from the engine's -------------------------------------
 while [ $# -gt 0 ]; do

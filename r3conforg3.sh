@@ -59,7 +59,7 @@
 
 set -uo pipefail
 
-VERSION="4.16.1"
+VERSION="4.17.1"
 
 # Startup trace (set by r3conforg3_tui.sh, or by hand: R3CONFORG3_TRACE=/tmp/t.log).
 # Traces only the setup phase, up to the "Client:" line, so a slow or stuck
@@ -1662,6 +1662,31 @@ for g in gids:
             up += int(hh.get("up", 0) or 0); down += int(hh.get("down", 0) or 0)
         fin = rs.find("finished")
         if fin is not None: last_finished = fin
+# v4.17.1: a host the deep scan lost (its group failed, or nmap gave up on it
+# under --host-timeout, which leaves a <host timedout="true"> with no ports)
+# keeps the open ports phase 2 found, from ports.xml, instead of vanishing from
+# every later stage. Those ports carry no service/version data, and the hosts
+# are listed in deep_fallback_hosts.txt so the run log and report can say so.
+def _addr(h):
+    return next((a.get("addr") for a in h.findall("address") if a.get("addrtype") in ("ipv4", "ipv6")), None)
+def _has_ports(h):
+    return h.find("ports/port") is not None
+fb = []
+try:
+    pr = ET.parse(os.path.join(os.path.dirname(pre), "ports.xml")).getroot()
+except (OSError, ET.ParseError):
+    pr = None
+if pr is not None:
+    have = {_addr(h) for h in hosts if _has_ports(h)}
+    for ph in pr.findall("host"):
+        a = _addr(ph)
+        if not a or a in have or ph.find("ports/port/state[@state='open']") is None: continue
+        hosts = [h for h in hosts if _addr(h) != a]
+        hosts.append(ph); fb.append(a)
+    if base is None and fb:
+        base = pr
+with open(os.path.join(os.path.dirname(pre), "deep_fallback_hosts.txt"), "w") as fh:
+    for a in fb: fh.write(a + "\n")
 if base is not None:
     for h in base.findall("host"): base.remove(h)
     rs = base.find("runstats")
@@ -1906,7 +1931,7 @@ run_nmap_stage() {
     else printf '  cms-scan: OFF (--cms-scan off given)\n'; fi
     printf '  debug:   verbose debug.log always written -> %s\n' "$DEBUG_LOG"
     if [ "$SKIP_TLS" -eq 1 ]; then printf '  tls:    SKIPPED (--skip-tls)\n'
-    else printf '  tls:    tlsx -tv -cipher -ve -ex -ss -mm -un -c %s%s -timeout 5 -retry 1%s on https URLs + SSL/TLS ports; header checks from the httpx response headers (no extra requests)\n' \
+    else printf '  tls:    tlsx -tv -cipher -ve -ex -ss -mm -un -c %s%s -timeout 5 -retry 1%s on https URLs + SSL/TLS ports, plus a version-only -sm ztls pass (SSL 3.0); header checks from the httpx response headers (no extra requests; skipped when a redirect ends on another host)\n' \
       "$TLSX_C" "${TLSX_DELAY:+ -delay $TLSX_DELAY}" "$([ "$TLS_CIPHERS" -eq 1 ] && echo ' -ce -ct insecure,weak -cec 5')"; fi
     if [ "$EXCL_N" -gt 0 ]; then
       printf '  exclude: %s do-not-touch entr(ies): nmap --excludefile %s, httpx %s, nuclei -eh %s, every list filtered\n' "$EXCL_N" "$EXCL_NMAP" "$HTTPX_REDIR" "$EXCL_HOSTS"
@@ -2032,6 +2057,10 @@ run_nmap_stage() {
     if nmap_finished "$g_oA.gnmap"; then mark_done "nmap.deep.g$gid"; else all_ok=0; fi
   done < "$gdir/index.tsv"
   if deep_merge_groups "$gdir" "$deep_oA" "$all_ok" && [ -f "$deep_oA.xml" ]; then
+    if [ -s "$NMAP_DIR/deep_fallback_hosts.txt" ]; then
+      warn "Phase 3 — $(count "$NMAP_DIR/deep_fallback_hosts.txt") host(s) got no service-scan result (timed out or group failed); kept their phase-2 open ports without service/version data (see deep_fallback_hosts.txt)."
+      alert fallback "Deep scan lost $(count "$NMAP_DIR/deep_fallback_hosts.txt") host(s) (host-timeout or failed group): their phase-2 open ports were kept without service/version data."
+    fi
     [ "$all_ok" -eq 1 ] && nmap_finished "$deep_oA.gnmap" && mark_done nmap
     ok "Phase 3 — deep scan XML -> $deep_oA.xml ($ngroups group(s) merged)"
     INPUT_XML_ABS="$(cd "$NMAP_DIR" 2>/dev/null && pwd)/deep.xml"
@@ -2562,9 +2591,14 @@ run_subs_web_stage() {
     if [ "$nin" -eq 0 ]; then
       warn "subs-nuclei: no targets — skipping."
     else
-      local etags="fuzz,fuzzing,dos,intrusive,bruteforce,brute-force,oast"
-      [ "$DEFAULT_LOGIN" -eq 1 ] || etags="$etags,default-login"
-      info "subs-nuclei: scanning $nin in-scope subdomain target(s) (default-login $([ "$DEFAULT_LOGIN" -eq 1 ] && echo ON || echo OFF))…"
+      local etags="fuzz,fuzzing,dos,intrusive,bruteforce,brute-force,oast" dls="OFF"
+      # v4.17.1: same rule as the main pass. With --dl-scan on (the default),
+      # default-login belongs to the panel-scoped stage only, so this blanket
+      # pass must NOT send login attempts to every subdomain. Blanket
+      # default-login here only when the user chose --dl-scan off.
+      if [ "$DEFAULT_LOGIN" -eq 1 ] && [ "$DL_SCAN" -ne 1 ]; then dls="ON (blanket)"
+      else etags="$etags,default-login"; [ "$DEFAULT_LOGIN" -eq 1 ] && dls="excluded (panel-scoped stage covers main-scope panels only)"; fi
+      info "subs-nuclei: scanning $nin in-scope subdomain target(s) (default-login $dls)…"
       : > "$NUC_DIR/nuclei_subs.err"
       local nuclei_subs_cmd=( "$NUCLEI_BIN" -l "$subs_nuclei_input"
         -type http,tcp,ssl,dns -s "$NUC_SEV"
@@ -2577,6 +2611,12 @@ run_subs_web_stage() {
       nuc_jsonl_to_txt "$NUCLEI_SUBS_JSON" "$NUCLEI_SUBS_TXT"
       local f; f=$(count "$NUCLEI_SUBS_TXT")
       ok "subs-nuclei: $f finding line(s) -> $NUCLEI_SUBS_TXT (JSONL: $NUCLEI_SUBS_JSON)"
+      # v4.17.1: subdomain findings get the same critical/high re-check and
+      # version-only flag as the main ones (nuclei_subs_review.jsonl).
+      if [ -s "$NUCLEI_SUBS_JSON" ]; then
+        nuclei_verify "$NUCLEI_SUBS_JSON" _subs
+        nuclei_review "$NUCLEI_SUBS_JSON" _subs
+      fi
     fi
   fi
   # Only clean httpx + nuclei passes count as finished; a failed/interrupted one
@@ -2794,6 +2834,14 @@ SKIP_SUMMARY=0            # --skip-summary -> don't build the consolidated repor
 NVD_CVES=0
 # Capture the exact command line for the engagement run log.
 RAW_ARGV=("$@")
+# v4.17: run mode + engagement config file (see the "Config files and modes"
+# block just before the argument parser).
+MODE="standard"           # --mode quick|standard|thorough|stealth (stage bundle on top of the profile)
+MODE_SRC="default"        # default | config | command line
+CONFIG_FILE=""            # --config <file> or a bare *.conf first argument
+CONTENT_SCAN_SET=0        # 1 when --content-scan was given explicitly (flag or config)
+SHOW_PLAN=0               # --show-plan: print the resolved settings / stage plan and exit
+START_PWD="$PWD"
 
 # ----------------------------------------------------------------------------
 # apply_profile — fill profile-controlled defaults for knobs the user did NOT
@@ -2871,6 +2919,38 @@ Usage:
   $0 -c <client> --targets <file> [options]
   $0 -c <client> <cidr|ip|host> [more...] [opts]
   $0 -c <client> -i <nmap.xml> [options]
+  $0 <engagement.conf> [options]          (settings from a config file)
+
+Config files and modes (v4.17):
+  <file>.conf / --config <file>
+                         Engagement config: "key = value" lines, key = a long flag
+                         name without the dashes (client = acme, profile = external,
+                         targets = ips.txt, domains = acme.com, acme.net,
+                         target = 10.0.0.0/24, content-scan = on, tcp-all = on).
+                         Read as data, never executed. Unknown keys stop the run.
+                         Relative file paths are taken from the config's folder.
+                         Run control (resume, force, dry-run, install-deps) is
+                         command-line only. Template: engagement.conf.example.
+  --mode <name>          quick | standard (default) | thorough | stealth. A stage
+                         bundle on top of --profile, which still sets the rates:
+                           quick     no JS sweep, UDP, default-login or CMS scan;
+                                     nuclei medium+.
+                           standard  the normal full run (same as no --mode).
+                           thorough  all 65535 TCP, nmap -sC, UDP top 100, JS depth
+                                     3, nuclei web + non-web, TLS cipher list, NVD
+                                     lookups; ASKS before content discovery.
+                           stealth   naabu 200 pps, -T2, nuclei 10 req/s, httpx 20,
+                                     gentler TLS; no JS sweep, UDP, logins, CMS,
+                                     service, net, DNS or bucket checks.
+                         No mode raises a profile's rate limits, and no mode turns
+                         on crawl-to-nuclei (DAST). Precedence: command-line flags
+                         > config file > mode > profile defaults.
+  --show-plan            Print the resolved profile, mode and stage on/off plan for
+                         this command, then exit. Nothing is scanned.
+  Every run saves its settings to <client>_summary_<ts>/run.conf. Resume with:
+                           $0 <...>/run.conf --resume [--force <stage>]
+  Off switches for mode bundles: --no-tcp-all, --no-scripts, --no-tls-ciphers,
+  --no-nvd-cves, --udp-scan on|off, --net-checks on|off.
 
 Required:
   -c, --client <name>    Client/engagement name. Prefixes every output folder
@@ -3389,6 +3469,219 @@ EOF
 }
 
 # ----------------------------------------------------------------------------
+# v4.17: Config files and modes
+# ----------------------------------------------------------------------------
+# An engagement config file holds "key = value" lines, where key is a long flag
+# name without the dashes (profile = external, targets = ips.txt). The file is
+# READ AS DATA, never sourced or eval'd: each known key is turned into the
+# matching flag, unknown keys stop the run, and run-control flags (resume,
+# force, dry-run, install-deps, ...) are refused — they belong on the command
+# line. Relative file paths are taken from the config file's own folder.
+#
+# --mode picks a stage bundle on top of the profile. It is expanded into the
+# same flags a user could type, placed FIRST, so the order of precedence is:
+#   command-line flags  >  config file  >  --mode bundle  >  --profile defaults
+# (later flags win in the parser; the profile only fills knobs nobody set).
+#
+# Value-taking keys (passed as "--key value").
+CFG_VALUES=" client engagement client-name assessor scope-summary report-config input output targets interface domains domains-file profile mode web-ports rl conc bulk nuclei-stall nuclei-max-time nmap-stats nuclei-tech nuclei-verify exclude httpx-ports nuclei-scope nuclei-severity httpx-rl dl-scan dl-max-host-errors dl-max-panels js-scan js-depth js-budget js-max-sites js-max-pages js-rate-limit js-concurrency js-host-timeout js-max-files-per-host js-trufflehog-timeout crawl-to-nuclei crawl-nuclei-max crawl-nuclei-per-host crawl-nuclei-budget udp-scan net-checks udp-top-ports udp-host-timeout net-host-timeout snmp-community-file svc-checks svc-host-timeout dns-checks bucket-checks content-scan content-wordlist content-ext content-depth content-rate content-time content-max-hosts cms-scan cms-max-sites bucket-max port-engine naabu-rate naabu-retries naabu-recheck deep-max-groups timing min-rate max-rate max-retries host-timeout min-hostgroup diff template-max-age go-bin "
+# Keys whose value is a file to read: a relative path is resolved against the
+# config file's folder (command-line paths stay relative to where you run it).
+CFG_PATHS=" input targets exclude domains-file snmp-community-file content-wordlist report-config "
+# Run-control flags: never accepted from a config file.
+CFG_DENY=" config force resume dry-run install-deps setup setcap-nmap no-pin help show-plan expand-config from-config "
+# on/off keys: key:<flag for on>:<flag for off> (an empty flag = nothing to pass).
+CFG_BOOLS="default-login:--default-login:--no-default-login
+nse:--nse:--no-nse
+pn:--pn:--discovery
+tcp-all:--tcp-all:--no-tcp-all
+scripts:--scripts:--no-scripts
+os:--os:
+tls-ciphers:--tls-ciphers:--no-tls-ciphers
+nvd-cves:--nvd-cves:--no-nvd-cves
+nuclei-auto:--nuclei-auto:
+js-verify:--js-verify:
+js-vendor-skip::--no-js-vendor-skip
+cms-aggressive:--cms-aggressive:
+allow-public:--allow-public:
+allow-private:--allow-private:
+skip-httpx:--skip-httpx:
+skip-gowitness:--skip-gowitness:
+skip-nuclei:--skip-nuclei:
+skip-tls:--skip-tls:
+skip-summary:--skip-summary:
+no-diff:--no-diff:"
+
+cfg_trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
+cfg_has() { case "$2" in *" $1 "*) return 0 ;; esac; return 1; }   # cfg_has <word> <" list ">
+# cfg_bool_entry <key> -> prints "onflag:offflag"; rc 1 if <key> is not an on/off key.
+cfg_bool_entry() {
+  local line
+  while IFS= read -r line; do
+    [ "${line%%:*}" = "$1" ] && { printf '%s\n' "${line#*:}"; return 0; }
+  done <<EOF
+$CFG_BOOLS
+EOF
+  return 1
+}
+# cfg_flag_to_bool <--flag> -> prints "key = on|off"; rc 1 if not an on/off flag.
+cfg_flag_to_bool() {
+  local line k rest on off
+  while IFS= read -r line; do
+    k="${line%%:*}"; rest="${line#*:}"; on="${rest%%:*}"; off="${rest#*:}"
+    if [ -n "$on" ] && [ "$1" = "$on" ]; then printf '%s = on\n' "$k"; return 0; fi
+    if [ -n "$off" ] && [ "$1" = "$off" ]; then printf '%s = off\n' "$k"; return 0; fi
+  done <<EOF
+$CFG_BOOLS
+EOF
+  return 1
+}
+cfg_abs() {   # cfg_abs <path> <base dir>
+  # shellcheck disable=SC2088  # matching a literal "~/" prefix on purpose
+  case "$1" in
+    "~/"*) printf '%s/%s' "$HOME" "${1#\~/}" ;;
+    /*)    printf '%s' "$1" ;;
+    *)     printf '%s/%s' "$2" "$1" ;;
+  esac
+}
+
+# cfg_load <file>: append the file's settings, as flags, to CFG_ARGS (targets
+# to CFG_TARGETS). Dies with the file name and line number on any bad line.
+CFG_ARGS=(); CFG_TARGETS=()
+cfg_load() {
+  local f="$1" dir n=0 line k v b on off lv t
+  local _ts=()
+  [ -f "$f" ] && [ -r "$f" ] || die "Config file not found or unreadable: $f"
+  dir="$(cd "$(dirname -- "$f")" && pwd)" || die "Cannot resolve the folder of config file: $f"
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n+1))
+    line="${line%$'\r'}"
+    [ "$n" -eq 1 ] && line="${line#$'\xef\xbb\xbf'}"     # tolerate a UTF-8 BOM
+    line="$(cfg_trim "$line")"
+    case "$line" in ''|'#'*|';'*|'['*) continue ;; esac
+    case "$line" in *=*) ;; *) die "$f line $n: expected 'key = value', got: $line" ;; esac
+    k="$(cfg_trim "${line%%=*}")"; v="$(cfg_trim "${line#*=}")"
+    case "$v" in *[[:space:]]'#'*) v="$(cfg_trim "${v%%[[:space:]]#*}")" ;; esac   # trailing "  # comment"
+    case "$v" in
+      \"*\") v="${v#\"}"; v="${v%\"}" ;;
+      \'*\') v="${v#\'}"; v="${v%\'}" ;;
+    esac
+    k="$(printf '%s' "$k" | tr 'A-Z_' 'a-z-')"; k="${k#--}"
+    case "$k" in exclude-file) k=exclude ;; client-name|client) : ;; esac
+    [ -n "$k" ] || die "$f line $n: missing key before '='."
+    if cfg_has "$k" "$CFG_DENY"; then
+      die "$f line $n: '$k' can't be set in a config file — pass --$k on the command line."
+    fi
+    if [ "$k" = target ]; then
+      [ -n "$v" ] || die "$f line $n: 'target' needs a value (an IP, CIDR or hostname)."
+      IFS=', ' read -r -a _ts <<< "$v"
+      for t in ${_ts[@]+"${_ts[@]}"}; do [ -n "$t" ] && CFG_TARGETS+=("$t"); done
+      continue
+    fi
+    if b="$(cfg_bool_entry "$k")"; then
+      on="${b%%:*}"; off="${b#*:}"
+      lv="$(printf '%s' "$v" | tr 'A-Z' 'a-z')"
+      case "$lv" in
+        on|yes|true|1)  if [ -n "$on" ];  then CFG_ARGS+=("$on");  fi ;;
+        off|no|false|0) if [ -n "$off" ]; then CFG_ARGS+=("$off"); fi ;;
+        *) die "$f line $n: '$k' must be on or off (got: $v)" ;;
+      esac
+      continue
+    fi
+    if cfg_has "$k" "$CFG_VALUES"; then
+      [ -n "$v" ] || die "$f line $n: '$k' needs a value."
+      if cfg_has "$k" "$CFG_PATHS"; then v="$(cfg_abs "$v" "$dir")"
+      elif [ "$k" = output ]; then v="$(cfg_abs "$v" "$START_PWD")"
+      fi
+      CFG_ARGS+=("--$k" "$v")
+      continue
+    fi
+    die "$f line $n: unknown setting '$k'. Use a long flag name without the dashes (for example: profile = external). See 'Config files and modes' in docs/usage.md."
+  done < "$f"
+}
+
+# mode_args <mode>: the flag bundle for a mode, into MODE_ARGS. These are
+# ordinary flags, so anything typed on the command line or set in the config
+# overrides them. Rates are only ever LOWERED by a mode (stealth); no mode
+# raises a profile's rate limits. No mode turns on crawl-to-nuclei (DAST):
+# that is always your own explicit --crawl-to-nuclei on. thorough's content
+# discovery is asked for separately (see the confirm step after parsing).
+MODE_ARGS=()
+# shellcheck disable=SC2054  # medium,high,critical is one comma-separated value
+mode_args() {
+  case "$1" in
+    quick)    MODE_ARGS=(--js-scan off --udp-scan off --no-default-login --dl-scan off --cms-scan off
+                         --nuclei-severity medium,high,critical) ;;
+    standard) MODE_ARGS=() ;;
+    thorough) MODE_ARGS=(--tcp-all --scripts --udp-top-ports 100 --js-depth 3 --nuclei-scope split
+                         --tls-ciphers --nvd-cves) ;;
+    stealth)  MODE_ARGS=(--naabu-rate 200 --timing 2 --rl 10 --httpx-rl 20
+                         --js-scan off --udp-scan off --no-default-login --dl-scan off --cms-scan off
+                         --svc-checks off --net-checks off --dns-checks off --bucket-checks off) ;;
+    *) die "--mode must be quick, standard, thorough or stealth (got: ${1:-<missing>})" ;;
+  esac
+}
+
+# Pre-pass: pull out --config / a bare *.conf first argument, load it, find the
+# mode (last --mode wins: command line over config), then rebuild "$@" as
+#   <mode bundle> <config flags> <config targets> <command-line args>
+EXPAND_ONLY=0
+_cli=()
+if [ $# -gt 0 ]; then
+  case "$1" in
+    -*) : ;;
+    *.conf|*.cfg) if [ -f "$1" ]; then CONFIG_FILE="$1"; shift; fi ;;
+  esac
+fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --config)
+      case "${2:-}" in ''|-*) die "--config needs a file." ;; esac
+      [ -z "$CONFIG_FILE" ] || die "Only one config file per run (got $CONFIG_FILE and $2)."
+      CONFIG_FILE="$2"; shift 2 ;;
+    --expand-config) EXPAND_ONLY=1; shift ;;        # internal (used by the TUI)
+    --from-config)   # internal: a config the TUI already expanded, up to --end-config
+      CONFIG_LABEL="${2:-}"; shift 2
+      while [ $# -gt 0 ] && [ "$1" != --end-config ]; do CFG_ARGS+=("$1"); shift; done
+      [ $# -gt 0 ] && shift ;;
+    *) _cli+=("$1"); shift ;;
+  esac
+done
+[ -n "$CONFIG_FILE" ] && cfg_load "$CONFIG_FILE"
+[ -n "$CONFIG_FILE" ] && CONFIG_LABEL="$(cfg_abs "$CONFIG_FILE" "$START_PWD")"
+CONFIG_LABEL="${CONFIG_LABEL:-}"
+
+if [ "$EXPAND_ONLY" -eq 1 ]; then
+  # Print the expanded arguments, NUL-separated, for the TUI; it then starts
+  # the engine with them (so both read the config through this one parser).
+  if [ -n "$CONFIG_LABEL" ]; then
+    printf '%s\0%s\0' --from-config "$CONFIG_LABEL"
+    for _t in ${CFG_ARGS[@]+"${CFG_ARGS[@]}"} ${CFG_TARGETS[@]+"${CFG_TARGETS[@]}"}; do printf '%s\0' "$_t"; done
+    printf '%s\0' --end-config
+  fi
+  for _t in ${_cli[@]+"${_cli[@]}"}; do printf '%s\0' "$_t"; done
+  exit 0
+fi
+
+_all=( ${CFG_ARGS[@]+"${CFG_ARGS[@]}"} ${_cli[@]+"${_cli[@]}"} )
+_i=0
+while [ "$_i" -lt "${#_all[@]}" ]; do
+  if [ "${_all[$_i]}" = "--mode" ]; then
+    MODE="${_all[$((_i+1))]:-}"
+    if [ "$_i" -lt "${#CFG_ARGS[@]}" ]; then MODE_SRC="config"; else MODE_SRC="command line"; fi
+  fi
+  _i=$((_i+1))
+done
+mode_args "$MODE"
+MODE_N=${#MODE_ARGS[@]}
+set -- ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} ${CFG_ARGS[@]+"${CFG_ARGS[@]}"} ${CFG_TARGETS[@]+"${CFG_TARGETS[@]}"} ${_cli[@]+"${_cli[@]}"}
+unset _all _i _t
+
+# SAVE_ARGS records every user setting the parser accepts (not the mode bundle),
+# one entry per flag ("--flag" or "--flag<US>value"), for <summary>/run.conf.
+SAVE_ARGS=(); TOK_POS=0; US=$'\x1f'
+
+# ----------------------------------------------------------------------------
 # Parse args
 # ----------------------------------------------------------------------------
 while [ $# -gt 0 ]; do
@@ -3426,6 +3719,8 @@ while [ $# -gt 0 ]; do
       while IFS= read -r _dl; do _dl="${_dl%%#*}"; add_domains "$_dl"; done < "$2"
       shift 2 ;;
     --profile)      PROFILE="${2:-}"; shift 2 ;;
+    --mode)         case "${2:-}" in quick|standard|thorough|stealth) MODE="$2" ;; *) die "--mode must be quick, standard, thorough or stealth" ;; esac; shift 2 ;;
+    --show-plan)    SHOW_PLAN=1; shift ;;
     --internal)     PROFILE="internal"; shift ;;
     --external)     PROFILE="external"; shift ;;
     --web-ports)    WEB_PORTS="${2:-}"; shift 2 ;;
@@ -3472,7 +3767,14 @@ while [ $# -gt 0 ]; do
     --crawl-nuclei-max) case "${2:-}" in ''|*[!0-9]*) die "--crawl-nuclei-max needs a number" ;; esac; CRAWL_NUC_MAX="$2"; SET_CRAWL_MAX=1; shift 2 ;;
     --crawl-nuclei-per-host) case "${2:-}" in ''|*[!0-9]*) die "--crawl-nuclei-per-host needs a number" ;; esac; CRAWL_NUC_PER_HOST="$2"; shift 2 ;;
     --crawl-nuclei-budget) case "${2:-}" in ''|*[!0-9]*) die "--crawl-nuclei-budget needs minutes (a number)" ;; esac; CRAWL_NUC_BUDGET_MIN="$2"; shift 2 ;;
-    --udp-scan|--net-checks) die "$1 was removed in v4.15: UDP and net-checks run by default (net-checks internal only). Use --no-udp-scan / --no-net-checks to turn them off." ;;
+    --udp-scan|--net-checks)
+                    # v4.17: on|off form (needed so a --mode bundle can be undone). The bare
+                    # pre-v4.15 opt-in form is still refused with the old explanation.
+                    case "${2:-}" in
+                      on|off) _v=1; [ "$2" = off ] && _v=0
+                              if [ "$1" = --udp-scan ]; then UDP_SCAN=$_v; else NET_CHECKS=$_v; fi; shift 2 ;;
+                      *) die "$1 was removed in v4.15: UDP and net-checks run by default (net-checks internal only). Use --no-udp-scan / --no-net-checks (or $1 on|off)." ;;
+                    esac ;;
     --no-udp-scan)  UDP_SCAN=0; shift ;;
     --udp-top-ports) case "${2:-}" in ''|*[!0-9]*) die "--udp-top-ports needs a number" ;; esac; UDP_TOP="$2"; shift 2 ;;
     --udp-host-timeout) case "${2:-}" in ''|*[!0-9]*) die "--udp-host-timeout needs seconds (a number)" ;; esac; UDP_HOST_TIMEOUT="$2"; shift 2 ;;
@@ -3486,7 +3788,7 @@ while [ $# -gt 0 ]; do
     --no-dns-checks) DNS_CHECKS=0; shift ;;
     --bucket-checks) case "${2:-}" in on) BUCKET_CHECKS=1 ;; off) BUCKET_CHECKS=0 ;; *) die "--bucket-checks must be on or off" ;; esac; shift 2 ;;
     --no-bucket-checks) BUCKET_CHECKS=0; shift ;;
-    --content-scan) case "${2:-}" in on) CONTENT_SCAN=1 ;; off) CONTENT_SCAN=0 ;; *) die "--content-scan must be on or off" ;; esac; shift 2 ;;
+    --content-scan) case "${2:-}" in on) CONTENT_SCAN=1 ;; off) CONTENT_SCAN=0 ;; *) die "--content-scan must be on or off" ;; esac; CONTENT_SCAN_SET=1; shift 2 ;;
     --content-wordlist) [ -n "${2:-}" ] || die "--content-wordlist needs a file"; CONTENT_WORDLIST="$2"; shift 2 ;;
     --content-ext)  case "${2:-}" in ''|*[!A-Za-z0-9.,_-]*) die "--content-ext needs a comma-separated list like php,txt,bak" ;; esac; CONTENT_EXT="$2"; shift 2 ;;
     --content-depth) case "${2:-}" in ''|*[!0-9]*) die "--content-depth needs a number" ;; esac; CONTENT_DEPTH="$2"; shift 2 ;;
@@ -3500,12 +3802,14 @@ while [ $# -gt 0 ]; do
     --pn)           NMAP_PN=1; SET_PN=1; shift ;;
     --discovery)    NMAP_PN=0; SET_PN=1; shift ;;
     --tcp-all)      TCP_ALL=1; shift ;;
+    --no-tcp-all)   TCP_ALL=0; shift ;;
     --port-engine)  case "${2:-}" in naabu|nmap) PORT_ENGINE="$2" ;; *) die "--port-engine must be naabu or nmap" ;; esac; shift 2 ;;
     --naabu-rate)   case "${2:-}" in ''|*[!0-9]*|0) die "--naabu-rate needs packets/sec (>0)" ;; esac; NAABU_RATE="$2"; SET_NAABU_RATE=1; shift 2 ;;
     --naabu-retries) case "${2:-}" in ''|*[!0-9]*) die "--naabu-retries needs a number" ;; esac; NAABU_RETRIES="$2"; shift 2 ;;
     --naabu-recheck) case "${2:-}" in auto|on|off) NAABU_RECHECK="$2" ;; *) die "--naabu-recheck must be auto, on or off" ;; esac; shift 2 ;;
     --deep-max-groups) case "${2:-}" in ''|*[!0-9]*|0) die "--deep-max-groups needs a number (>0)" ;; esac; DEEP_MAX_GROUPS="$2"; shift 2 ;;
     --scripts)      NMAP_SCRIPTS=1; shift ;;
+    --no-scripts)   NMAP_SCRIPTS=0; shift ;;
     --os)           NMAP_OS=1; shift ;;
     --nse)          NMAP_NSE=1; SET_NSE=1; shift ;;
     --no-nse)       NMAP_NSE=0; SET_NSE=1; shift ;;
@@ -3514,6 +3818,7 @@ while [ $# -gt 0 ]; do
     --resume)       RESUME=1; shift ;;
     --skip-summary) SKIP_SUMMARY=1; shift ;;
     --nvd-cves)      NVD_CVES=1; shift ;;
+    --no-nvd-cves)   NVD_CVES=0; shift ;;
     --force)
       case "${2:-}" in
         nmap|parse|httpx|gowitness|nuclei|subs|subs-web|tls|content-scan|cms-scan|summary|all)
@@ -3532,6 +3837,7 @@ while [ $# -gt 0 ]; do
     --skip-nuclei)    SKIP_NUCLEI=1; shift ;;
     --skip-tls)       SKIP_TLS=1; shift ;;
     --tls-ciphers)    TLS_CIPHERS=1; shift ;;
+    --no-tls-ciphers) TLS_CIPHERS=0; shift ;;
     --diff)         case "${2:-}" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]) DIFF_TS="$2" ;; *) die "--diff needs a run timestamp like 20260101_120000" ;; esac; shift 2 ;;
     --no-diff)      NO_DIFF=1; shift ;;
     --install-deps|--setup) INSTALL_DEPS=1; shift ;;
@@ -3545,14 +3851,30 @@ while [ $# -gt 0 ]; do
     *)              POSITIONAL+=("$1"); shift ;;   # bare target (CIDR/IP/host)
   esac
   [ "$#" -lt "$argument_count" ] || die "$argument requires a value."
-  if [ "$((argument_count - $#))" -eq 2 ] && [ "$argument" != -- ]; then
+  _consumed=$((argument_count - $#))
+  if [ "$_consumed" -eq 2 ] && [ "$argument" != -- ]; then
     case "$argument_value" in --*|-c|-i|-o|-h) die "$argument requires a value before $argument_value." ;; esac
   fi
+  # Remember user settings (not the --mode bundle) for <summary>/run.conf.
+  # Domains and bare targets are saved from DOMAINS / POSITIONAL instead.
+  if [ "$TOK_POS" -ge "$MODE_N" ]; then
+    case "$argument" in
+      --domains|--domains-file|--) : ;;
+      -*) if [ "$_consumed" -eq 2 ]; then SAVE_ARGS+=("$argument$US$argument_value"); else SAVE_ARGS+=("$argument"); fi ;;
+    esac
+  fi
+  TOK_POS=$((TOK_POS + _consumed))
 done
 
 # Fill profile-controlled defaults for any knob the user didn't set explicitly.
 # (Dies on an unknown --profile.) Internal keeps current behavior.
 apply_profile
+# stealth: gentler TLS handshakes too (tlsx is profile-set, not a flag). Only
+# ever lowers: the external profile's 200ms delay is kept, never shortened.
+if [ "$MODE" = stealth ]; then
+  [ "$TLSX_C" -gt 5 ] && TLSX_C=5
+  [ -n "$TLSX_DELAY" ] || TLSX_DELAY="200ms"
+fi
 
 # Passive subdomain discovery: external profile + --domains only.
 #   - --domains with the INTERNAL profile is a HARD ERROR (not ignored).
@@ -3569,6 +3891,49 @@ if [ "${#DOMAINS[@]}" -gt 0 ]; then
   done
   DOMAINS=("${_uniq[@]}")
   SUBS_ENABLED=1
+fi
+
+# --show-plan: print what this command would run, then exit (no scanning).
+if [ "$SHOW_PLAN" -eq 1 ]; then
+  _on() { if [ "$1" -eq 1 ]; then printf 'ON '; else printf 'off'; fi; }
+  _ext=0; [ "$PROFILE" = external ] && _ext=1
+  echo "R3conForg3 v${VERSION} — plan (nothing is scanned)"
+  echo "  profile : $PROFILE"
+  echo "  mode    : $MODE ($MODE_SRC)"
+  echo "  config  : ${CONFIG_LABEL:-none}"
+  echo "  client  : ${CLIENT:-<missing --client>}"
+  echo "  scope   : ${TARGETS_FILE:+--targets $TARGETS_FILE }${INPUT_XML:+-i $INPUT_XML }${POSITIONAL[*]:-}"
+  [ "${#DOMAINS[@]}" -gt 0 ] && echo "  domains : ${DOMAINS[*]}"
+  echo "  stages:"
+  printf '    %s  subdomain discovery (subfinder/assetfinder/dnsx)%s\n' "$(_on "${SUBS_ENABLED:-0}")" "$([ "${SUBS_ENABLED:-0}" -eq 1 ] || echo ' — external + --domains only')"
+  _hd=0; [ "$NMAP_PN" -eq 0 ] && _hd=1
+  printf '    %s  host discovery (nmap -sn)%s\n' "$(_on $_hd)" "$([ $_hd -eq 1 ] || echo ' — -Pn')"
+  printf '    ON   port scan (%s): %s, %s pps\n' "$PORT_ENGINE" "$([ "$TCP_ALL" -eq 1 ] && echo 'all 65535 TCP' || echo 'top 1000 TCP')" "${NAABU_RATE:-?}"
+  printf '    ON   service scan (nmap -sV %s%s)\n' "$NMAP_TIMING" "$([ "$NMAP_SCRIPTS" -eq 1 ] && echo ' -sC')"
+  printf '    %s  UDP scan + SNMP/IPMI/NTP/TFTP (top %s)\n' "$(_on "$UDP_SCAN")" "$UDP_TOP"
+  _nc=0; [ "$_ext" -eq 0 ] && [ "$NET_CHECKS" -eq 1 ] && _nc=1
+  printf '    %s  SMB/LDAP net-checks%s\n' "$(_on $_nc)" "$([ "$_ext" -eq 1 ] && echo ' — internal only')"
+  printf '    %s  unauthenticated service checks\n' "$(_on "$SVC_CHECKS")"
+  printf '    %s  httpx (rate %s)\n' "$(_on $((1 - SKIP_HTTPX)))" "$HTTPX_RL"
+  printf '    %s  gowitness screenshots\n' "$(_on $((1 - SKIP_GOWITNESS)))"
+  printf '    %s  JS secret sweep (katana + trufflehog, depth %s)\n' "$(_on "$JS_SCAN")" "$JS_DEPTH"
+  printf '    %s  default-login (panels %s, nuclei templates %s)\n' "$(_on $(( DL_SCAN | DEFAULT_LOGIN )))" "$([ "$DL_SCAN" -eq 1 ] && echo on || echo off)" "$([ "$DEFAULT_LOGIN" -eq 1 ] && echo on || echo off)"
+  printf '    %s  nuclei (severity %s, scope %s, rate %s)\n' "$(_on $((1 - SKIP_NUCLEI)))" "$NUC_SEV" "$NUC_SCOPE" "$NUC_RL"
+  printf '    %s  CMS deep scan (WPScan/droopescan)\n' "$(_on "$CMS_SCAN")"
+  if [ "$MODE" = thorough ] && [ "$CONTENT_SCAN_SET" -eq 0 ]; then
+    echo "    ASK  content discovery (feroxbuster) — thorough mode asks before it starts"
+  else
+    printf '    %s  content discovery (feroxbuster)\n' "$(_on "$CONTENT_SCAN")"
+  fi
+  printf '    %s  crawl-to-nuclei DAST (never part of a mode)\n' "$(_on "$CRAWL_TO_NUCLEI")"
+  printf '    %s  TLS checks (tlsx c=%s%s, cipher list %s)\n' "$(_on $((1 - SKIP_TLS)))" "$TLSX_C" "${TLSX_DELAY:+ delay $TLSX_DELAY}" "$([ "$TLS_CIPHERS" -eq 1 ] && echo on || echo off)"
+  _dn=0; _bk=0
+  [ "${SUBS_ENABLED:-0}" -eq 1 ] && { _dn=$DNS_CHECKS; _bk=$BUCKET_CHECKS; }
+  printf '    %s  DNS/email + takeover checks%s\n' "$(_on $_dn)" "$([ "${SUBS_ENABLED:-0}" -eq 1 ] || echo ' — external + --domains only')"
+  printf '    %s  cloud bucket checks%s\n' "$(_on $_bk)" "$([ "${SUBS_ENABLED:-0}" -eq 1 ] || echo ' — external + --domains only')"
+  printf '    %s  NVD CVE lookups\n' "$(_on "$NVD_CVES")"
+  printf '    %s  report\n' "$(_on $((1 - SKIP_SUMMARY)))"
+  exit 0
 fi
 
 # Make prior `go install` bin dirs visible, so detection finds PD tools (nuclei,
@@ -3636,6 +4001,25 @@ OUT_DIR="${OUT_DIR%/}"
 [ -n "$OUT_DIR" ] || OUT_DIR="."
 mkdir -p "$OUT_DIR" || die "Cannot create output dir: $OUT_DIR"
 
+# thorough mode: content discovery (feroxbuster directory brute-force) is asked
+# for, not assumed — unless --content-scan on|off was given (flag or config).
+# The answer is saved to run.conf, so --resume with it never asks again.
+if [ "$MODE" = thorough ] && [ "$CONTENT_SCAN_SET" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+  if [ -t 0 ] && [ -t 2 ]; then
+    printf '%s[?]%s thorough mode includes content discovery (feroxbuster): a directory brute-force,\n    thousands of requests per web host, clearly visible in the client'"'"'s logs.\n    Run it in this scan? [y/N] ' "$C_BLD" "$C_RST" >&2
+    _ans=""; read -r _ans || _ans=""
+    case "$_ans" in
+      y|Y|yes|YES|Yes) CONTENT_SCAN=1; info "Content discovery: ON (confirmed)." ;;
+      *)               CONTENT_SCAN=0; info "Content discovery: off (not confirmed)." ;;
+    esac
+  else
+    CONTENT_SCAN=0
+    warn "thorough mode: content discovery NOT started — no terminal to confirm it (e.g. under the TUI). Add --content-scan on (or 'content-scan = on' in the config) to include it."
+  fi
+  SAVE_ARGS+=("--content-scan$US$([ "$CONTENT_SCAN" -eq 1 ] && echo on || echo off)")
+  CONTENT_SCAN_SET=1
+fi
+
 # Run timestamp. With --resume, reuse the most recent prior run for this client
 # (so stages can skip work already done); otherwise start a fresh timestamp.
 RUN_TS=""
@@ -3689,6 +4073,46 @@ CONTENT_DIR="$RUN_DIR/${CLIENT_SAFE}_content_${RUN_TS}"
 CMS_DIR="$RUN_DIR/${CLIENT_SAFE}_cms_${RUN_TS}"
 SUMMARY_DIR="$RUN_DIR/${CLIENT_SAFE}_summary_${RUN_TS}"
 mkdir -p "$PARSE_DIR" "$SUMMARY_DIR" || die "Cannot create output dirs."
+
+# v4.17: save this run's settings as <summary>/run.conf, a config file that
+# re-runs or resumes the same scan:  r3conforg3.sh <summary>/run.conf --resume
+# Holds settings only (no secrets: API keys stay in key.config). Paths are made
+# absolute. A resumed run keeps the original file.
+write_run_conf() {
+  local out="$1" e flag val k line t
+  {
+    echo "# r3conforg3 run settings — written by v${VERSION} at $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "# Re-run or resume this scan with:"
+    echo "#   bash r3conforg3.sh $out --resume"
+    echo "#   bash r3conforg3.sh $out --resume --force nuclei"
+    echo "client = $CLIENT"
+    echo "profile = $PROFILE"
+    echo "mode = $MODE"
+    for e in ${SAVE_ARGS[@]+"${SAVE_ARGS[@]}"}; do
+      case "$e" in *"$US"*) flag="${e%%"$US"*}"; val="${e#*"$US"}" ;; *) flag="$e"; val="" ;; esac
+      case "$flag" in
+        -c|--client|--profile|--internal|--external|--mode) continue ;;
+        -i) flag=--input ;; -o) flag=--output ;; --exclude-file) flag=--exclude ;;
+      esac
+      k="${flag#--}"
+      if [ -n "$val" ] && cfg_has "$k" "$CFG_VALUES"; then
+        if cfg_has "$k" "$CFG_PATHS" || [ "$k" = output ]; then val="$(cfg_abs "$val" "$START_PWD")"; fi
+        echo "$k = $val"
+      elif [ -z "$val" ] && line="$(cfg_flag_to_bool "$flag")"; then
+        echo "$line"
+      fi   # anything else (resume, force, dry-run, ...) is run control: not saved
+    done
+    if [ "${#DOMAINS[@]}" -gt 0 ]; then
+      line=""; for t in "${DOMAINS[@]}"; do line="${line:+$line, }$t"; done
+      echo "domains = $line"
+    fi
+    for t in ${POSITIONAL[@]+"${POSITIONAL[@]}"}; do echo "target = $t"; done
+  } > "$out"
+}
+RUN_CONF="$SUMMARY_DIR/run.conf"
+if [ "$RESUME" -eq 0 ] || [ ! -f "$RUN_CONF" ]; then
+  write_run_conf "$RUN_CONF" 2>/dev/null || warn "Could not write $RUN_CONF"
+fi
 DONE_DIR="$SUMMARY_DIR/.done"
 if [ "$RESUME" -eq 1 ] && [ ! -d "$DONE_DIR" ] && [ -s "$SUMMARY_DIR/run.log" ]; then
   LEGACY_RESUME=1
@@ -3760,6 +4184,7 @@ NUCLEI_SUBS_JSON="$NUC_DIR/nuclei_subs.jsonl"
 HTTPX_SUBS_JSON="$HTTPX_DIR/httpx_subs.jsonl"
 # TLS & header checks (v4.5).
 TLSX_JSON="$TLS_DIR/tlsx.jsonl"
+TLSX_ZTLS_JSON="$TLS_DIR/tlsx_ztls.jsonl"   # v4.17.1: ztls version-only pass (SSL 3.0 detection)
 CHECKS_JSON="$TLS_DIR/checks.jsonl"
 CHECKS_TSV="$TLS_DIR/checks.tsv"
 # Engagement artifacts (in the summary folder).
@@ -3804,6 +4229,15 @@ HTTPX_REDIR="-follow-redirects"; [ "$EXCL_N" -gt 0 ] && HTTPX_REDIR="-follow-hos
 # Announce the active engagement profile prominently.
 PROFILE_UC="$(printf '%s' "$PROFILE" | tr '[:lower:]' '[:upper:]')"
 printf '%s==== PROFILE: %s ENGAGEMENT ====%s\n' "$C_BLD" "$PROFILE_UC" "$C_RST"
+case "$MODE" in
+  quick)    _mdesc="first look: no JS sweep, UDP, default-login or CMS scan; nuclei medium+" ;;
+  standard) _mdesc="the full default run" ;;
+  thorough) _mdesc="all 65535 TCP, nmap -sC, UDP top 100, deeper JS crawl, nuclei web + non-web, TLS cipher list, NVD lookups" ;;
+  stealth)  _mdesc="low rates (naabu 200 pps, -T2, nuclei 10 req/s, httpx 20); no JS sweep, UDP, logins, CMS or service/DNS/bucket checks" ;;
+esac
+info "Mode: $MODE ($MODE_SRC) — $_mdesc."
+[ -n "$CONFIG_LABEL" ] && info "Config: $CONFIG_LABEL"
+[ "$MODE" != standard ] && info "Preview any combination without scanning: add --show-plan."
 if [ "$PROFILE" = "external" ]; then
   info "External profile: expects PUBLIC targets (private refused unless --allow-private); NO host-discovery phase, -Pn enforced, -T3, more retries, SMB-NSE off, default-login on (real logins — lockout risk; --no-default-login to disable), gentler nuclei/httpx rates."
 else
@@ -3852,6 +4286,9 @@ DROOPESCAN_BIN="$(resolve_bin "$DROOPESCAN_BIN" droopescan || true)"
   echo "R3conForg3 (r3conforg3.sh) v${VERSION} — engagement run log"
   echo "client:    $CLIENT_SAFE"
   echo "profile:   $PROFILE"
+  echo "mode:      $MODE ($MODE_SRC)"
+  echo "config:    ${CONFIG_LABEL:-none}"
+  echo "settings:  $RUN_CONF"
   echo "run:       $RUN_TS"
   echo "started:   $(ts)"
   echo "operator:  $(id -un 2>/dev/null) (uid $(id -u 2>/dev/null)) on $(hostname 2>/dev/null)"
@@ -4073,7 +4510,7 @@ if [ ! -s "$ACTIVITY_LOG" ]; then
     printf '# TSV columns: start_iso\tend_iso\tduration_s\tsrc_ip\tstage\ttarget\texit\tcommand\n'
   } >> "$ACTIVITY_LOG" 2>/dev/null
 fi
-info "Context: profile=$PROFILE src_ip=$SRC_IP engagement=$(printf '%s' "${ENGAGEMENT:-$CLIENT_SAFE}" | tr ' ' '_') port_engine=$PORT_ENGINE root=$([ "$(id -u 2>/dev/null)" = 0 ] && echo yes || echo no) scan_interface=$(printf '%s' "${SCAN_INTERFACE:-unknown}" | tr '[:space:]' '_')"
+info "Context: profile=$PROFILE mode=$MODE src_ip=$SRC_IP engagement=$(printf '%s' "${ENGAGEMENT:-$CLIENT_SAFE}" | tr ' ' '_') port_engine=$PORT_ENGINE root=$([ "$(id -u 2>/dev/null)" = 0 ] && echo yes || echo no) scan_interface=$(printf '%s' "${SCAN_INTERFACE:-unknown}" | tr '[:space:]' '_')"
 [ "${SKIP_NUCLEI:-0}" -eq 1 ] || nuclei_template_age_check
 
 # =============================================================================
@@ -4658,13 +5095,21 @@ PYEOF
 # target (2x timeout, 2 retries). A finding nuclei reproduces is "confirmed";
 # one it doesn't is kept but marked "not reproduced" (flaky or false positive).
 VERIFY_RAN=0
+# $1 = findings JSONL (default the main nuclei.jsonl), $2 = file tag ("" for
+# main, "_subs" for the subdomain pass). Outputs verify$2.jsonl and the
+# done-marker nuclei.verify$2. v4.17.1: the marker is only reused when the
+# critical/high set it re-checked is IDENTICAL to the current one (saved in
+# verify$2.basis); before, a resume reused it blindly and the review then
+# compared file times, which threw away a valid re-check after any re-merge.
 nuclei_verify() {
+  local src="${1:-$NUCLEI_JSON}" tag="${2:-}"
   VERIFY_RAN=0
-  if [ "$NUC_VERIFY" -ne 1 ]; then info "nuclei verify: off (--nuclei-verify off)."; return 0; fi
-  if ! have python3; then warn "nuclei verify: needs python3; skipped."; return 0; fi
-  if is_done nuclei.verify; then ok "nuclei verify: already finished in this run; reusing."; VERIFY_RAN=1; return 0; fi
-  local vt="$NUC_DIR/verify_targets.txt" vi="$NUC_DIR/verify_ids.txt" k n rc=0
-  python3 -I - "$NUCLEI_JSON" "$vt" "$vi" <<'PYEOF'
+  if [ "$NUC_VERIFY" -ne 1 ]; then info "nuclei verify$tag: off (--nuclei-verify off)."; return 0; fi
+  if ! have python3; then warn "nuclei verify$tag: needs python3; skipped."; return 0; fi
+  [ -s "$src" ] || return 0
+  local vt="$NUC_DIR/verify${tag}_targets.txt" vi="$NUC_DIR/verify${tag}_ids.txt" basis="$NUC_DIR/verify${tag}.basis"
+  local vout="$NUC_DIR/verify${tag}.jsonl" k n rc=0
+  python3 -I - "$src" "$vt" "$vi" <<'PYEOF'
 import sys, json, re
 src, vt, vi = sys.argv[1:4]
 ids, tg = [], []
@@ -4679,29 +5124,35 @@ for l in open(src, errors="replace"):
     t = m.group(1) if m else t.split("/")[0]
     if tid and tid not in ids: ids.append(tid)
     if t and t not in tg: tg.append(t)
-open(vt, "w").write("".join(x + "\n" for x in tg))
-open(vi, "w").write(",".join(ids))
+open(vt, "w").write("".join(x + "\n" for x in sorted(tg)))
+open(vi, "w").write(",".join(sorted(ids)))
 PYEOF
   n=$(count "$vt"); k=$(tr ',' '\n' < "$vi" 2>/dev/null | grep -c .)
-  if [ "$n" -eq 0 ] || [ "${k:-0}" -eq 0 ]; then
-    info "nuclei verify: no critical/high findings to re-check."
-    mark_done nuclei.verify; VERIFY_RAN=1; return 0
+  local cur_basis; cur_basis="$(cat "$vi" "$vt" 2>/dev/null | cksum)"
+  if is_done "nuclei.verify$tag" && [ -f "$vout" ] && [ "$(cat "$basis" 2>/dev/null)" = "$cur_basis" ]; then
+    ok "nuclei verify$tag: already finished for this exact critical/high set; reusing."; VERIFY_RAN=1; return 0
   fi
-  info "nuclei verify: re-running $k critical/high template(s) on $n target(s) (timeout $((NUC_TIMEOUT * 2))s, 2 retries)…"
-  : > "$NUC_DIR/nuclei_verify.err"
+  clear_done "nuclei.verify$tag"; rm -f "$vout" "$basis"
+  if [ "$n" -eq 0 ] || [ "${k:-0}" -eq 0 ]; then
+    info "nuclei verify$tag: no critical/high findings to re-check."
+    : > "$vout"; printf '%s\n' "$cur_basis" > "$basis"; mark_done "nuclei.verify$tag"; VERIFY_RAN=1; return 0
+  fi
+  info "nuclei verify$tag: re-running $k critical/high template(s) on $n target(s) (timeout $((NUC_TIMEOUT * 2))s, 2 retries)…"
+  : > "$NUC_DIR/nuclei_verify$tag.err"
   local cmd=( "$NUCLEI_BIN" -l "$vt" -id "$(cat "$vi")" -s critical,high
-    -etags "$NUC_ETAGS" -ni -dast=false
+    -etags "${NUC_ETAGS:-fuzz,fuzzing,dos,intrusive,bruteforce,brute-force,oast,default-login}" -ni -dast=false
     -rl "$NUC_RL" -c "$NUC_C" -bs "$NUC_BS"
     -timeout $(( NUC_TIMEOUT * 2 )) -retries 2 -mhe 50
     -stats -duc -nc
-    -jsonl -o "$NUC_DIR/verify.jsonl" )
-  nuclei_watched "nuclei verify ($k templates, $n targets)" "$NUC_DIR/nuclei_verify.err" "${cmd[@]}" || rc=$?
-  nuc_jsonl_to_txt "$NUC_DIR/verify.jsonl" "$NUC_DIR/verify.txt"
+    -jsonl -o "$vout" )
+  nuclei_watched "nuclei verify$tag ($k templates, $n targets)" "$NUC_DIR/nuclei_verify$tag.err" "${cmd[@]}" || rc=$?
+  [ -f "$vout" ] || : > "$vout"   # nuclei may not create the file when nothing hits
+  nuc_jsonl_to_txt "$vout" "$NUC_DIR/verify$tag.txt"
   if [ $rc -eq 0 ]; then
-    mark_done nuclei.verify; VERIFY_RAN=1
-    ok "nuclei verify: $(count "$NUC_DIR/verify.txt") re-check hit(s)."
+    printf '%s\n' "$cur_basis" > "$basis"; mark_done "nuclei.verify$tag"; VERIFY_RAN=1
+    ok "nuclei verify$tag: $(count "$NUC_DIR/verify$tag.txt") re-check hit(s)."
   else
-    warn "nuclei verify exited non-zero (see $NUC_DIR/nuclei_verify.err); critical/high findings stay unverified."
+    warn "nuclei verify$tag exited non-zero (see $NUC_DIR/nuclei_verify$tag.err); critical/high findings stay unverified."
   fi
 }
 
@@ -4713,15 +5164,20 @@ PYEOF
 #                       (compare_versions / version_compare in its matchers):
 #                       the banner says vulnerable, nothing was exploited
 #   detected            medium/low/info, single pass (not re-checked)
+# $1 = findings JSONL (default nuclei.jsonl), $2 = tag ("" main / "_subs").
+# Writes nuclei$2_review.jsonl + findings_review$2.tsv.
 nuclei_review() {
-  [ -s "$NUCLEI_JSON" ] || return 0
-  if ! have python3; then warn "nuclei review: needs python3; findings are not classified."; return 0; fi
-  VERIFY_RAN="$VERIFY_RAN" TPL_HOME="$USER_HOME" python3 -I - "$NUCLEI_JSON" "$NUC_DIR/verify.jsonl" \
-      "$NUC_DIR/nuclei_review.jsonl" "$NUC_DIR/findings_review.tsv" <<'PYEOF'
+  local src="${1:-$NUCLEI_JSON}" tag="${2:-}"
+  [ -s "$src" ] || return 0
+  if ! have python3; then warn "nuclei review$tag: needs python3; findings are not classified."; return 0; fi
+  local rj="$NUC_DIR/nuclei${tag}_review.jsonl" rt="$NUC_DIR/findings_review${tag}.tsv"
+  VERIFY_RAN="$VERIFY_RAN" TPL_HOME="$USER_HOME" python3 -I - "$src" "$NUC_DIR/verify${tag}.jsonl" \
+      "$rj" "$rt" <<'PYEOF'
 import sys, os, re, json
 src, ver, out_j, out_t = sys.argv[1:5]
-ran = (os.environ.get("VERIFY_RAN") == "1" and os.path.isfile(ver)
-       and os.stat(ver).st_mtime_ns >= os.stat(src).st_mtime_ns)
+# VERIFY_RAN=1 only when nuclei_verify finished for exactly this critical/high
+# set (it checks a basis hash), so no file-time comparison is needed here.
+ran = os.environ.get("VERIFY_RAN") == "1" and os.path.isfile(ver)
 home = os.environ.get("TPL_HOME") or os.path.expanduser("~")
 VERRE = re.compile(r"compare_versions\s*\(|version_compare\s*\(")
 def tid(o): return o.get("template-id") or o.get("templateID") or ""
@@ -4781,7 +5237,7 @@ with open(out_j, "w") as fj, open(out_t, "w") as ft:
                                               "" if cvss in (None, "") else cvss, cves.upper())) + "\n")
         cnt[verdict] = cnt.get(verdict, 0) + 1
 PYEOF
-  [ $? -eq 0 ] && ok "nuclei review: $(tail -n +2 "$NUC_DIR/findings_review.tsv" 2>/dev/null | awk -F'\t' '{c[$2]++} END{s=""; split("confirmed|needs manual check|not reproduced|detected", o, "|"); for(i=1;i<=4;i++) if (c[o[i]]) s=s (s?", ":"") o[i] " " c[o[i]]; print (s?s:"no findings")}') -> $NUC_DIR/findings_review.tsv"
+  [ $? -eq 0 ] && ok "nuclei review$tag: $(tail -n +2 "$rt" 2>/dev/null | awk -F'\t' '{c[$2]++} END{s=""; split("confirmed|needs manual check|not reproduced|detected", o, "|"); for(i=1;i<=4;i++) if (c[o[i]]) s=s (s?", ":"") o[i] " " c[o[i]]; print (s?s:"no findings")}') -> $rt"
   return 0
 }
 
@@ -5616,6 +6072,104 @@ audited_capture() {   # $1 = stage label, $2 = audit target, rest = command
   return "$rc"
 }
 
+# ---- check-output parsers (v4.17.1) ------------------------------------------
+# Pure text -> verdict functions used by the svc/DNS stages. Kept separate so
+# tests/test_check_parsers.sh can feed them real tool output without a network.
+# Each one reads exactly what the tool prints, so a banner, a URL or an
+# unrelated word can no longer trigger a finding.
+
+# nmap rdp-enum-encryption output -> 0 when the server accepts a non-NLA
+# security layer (Native RDP or SSL: SUCCESS), i.e. NLA is NOT enforced.
+# A server that only answers CredSSP/RDSTLS requires NLA -> 1.
+rdp_nla_not_required() {   # $1 = nmap output
+  grep -q 'rdp-enum-encryption' <<< "$1" || return 1
+  grep -qiE '(Native RDP|[|[:space:]]SSL):[[:space:]]*SUCCESS' <<< "$1"
+}
+
+# showmount -e / nmap nfs-showmount output -> 0 when at least one export path
+# is listed. Only lines that START with a path count ("/data *" from showmount,
+# "|   /home 10.0.0.0/..." from nmap); the nmap banner URL and "111/tcp" do not.
+nfs_exports_listed() {   # $1 = output
+  grep -qiE 'clnt_create|RPC: ' <<< "$1" && return 1
+  grep -qE '^[|_[:space:]]*/[^[:space:]]*([[:space:]]|$)' <<< "$1"
+}
+
+# nmap ms-sql-empty-password: success lines are "sa:<empty> => Login Success"
+# (or "=> Password expired" etc., which still proves the empty password works).
+mssql_empty_password() {
+  grep -qE '<empty>[[:space:]]*=>' <<< "$1"
+}
+# nmap mysql-empty-password: "root account has empty password".
+mysql_empty_password() {
+  grep -qiE 'account has empty password' <<< "$1"
+}
+
+# SPF verdict from the TXT records of a domain (one record per line):
+#   missing | multiple | permissive (+all / bare all) | neutral (?all) |
+#   noall | redirect (no "all" but a redirect= modifier: fine) | ok (-all/~all)
+# The "all" mechanism is matched as a whole TOKEN, so "include:spf.firewall.com"
+# or "a:smallmail.example.com" can never read as "+all".
+spf_verdict() {   # $1 = TXT records, one per line
+  local recs n all
+  recs="$(printf '%s\n' "$1" | grep -iE '^[[:space:]]*v=spf1([[:space:]]|$)')"
+  n=$(printf '%s\n' "$recs" | grep -c .)
+  if [ "$n" -eq 0 ]; then echo missing; return 0; fi
+  if [ "$n" -gt 1 ]; then echo multiple; return 0; fi
+  all="$(printf '%s\n' "$recs" | tr '[:space:]' '\n' | grep -iE '^[-~?+]?all$' | tail -n 1 | tr 'A-Z' 'a-z')"
+  case "$all" in
+    all|+all)  echo permissive ;;
+    -all|~all) echo ok ;;
+    '?all')    echo neutral ;;
+    *) if grep -qiE '(^|[[:space:]])redirect=' <<< "$recs"; then echo redirect; else echo noall; fi ;;
+  esac
+}
+
+# DMARC record -> its p= policy, lowercased (none|quarantine|reject|""). Tags
+# are split on ";" so "sp=none" (the subdomain policy) is never read as p=none.
+dmarc_policy() {   # $1 = record
+  printf '%s\n' "$1" | tr ';' '\n' \
+    | sed -n 's/^[[:space:]]*[pP][[:space:]]*=[[:space:]]*\([A-Za-z]*\).*/\1/p' | head -n 1 | tr 'A-Z' 'a-z'
+}
+
+# dig "+noall +comments +answer TXT" output on stdin -> first line = the DNS
+# status (NOERROR, NXDOMAIN, SERVFAIL, … or FAILED when dig got no answer at
+# all, e.g. a timeout), then one line per TXT record with its strings joined.
+# The status is what separates "no record" from "the lookup failed".
+dig_txt_parse() {
+  awk '
+    /status:/ { if (match($0, /status: [A-Z]+/)) st = substr($0, RSTART + 8, RLENGTH - 8) }
+    /^[^;]/ && $4 == "TXT" {
+      s = $0; sub(/^[^ \t]+[ \t]+[0-9]+[ \t]+IN[ \t]+TXT[ \t]+/, "", s)
+      gsub(/" "/, "", s); gsub(/"/, "", s); r[++n] = s
+    }
+    END { print (st == "" ? "FAILED" : st); for (i = 1; i <= n; i++) print r[i] }'
+}
+
+# One audited TXT lookup -> dig_txt_parse output (status line, then records).
+dns_txt() {   # $1 = audit label, $2 = name
+  audited_capture "$1" "$2" "$DIG_BIN" +time=5 +tries=2 +noall +comments +answer TXT "$2" 2>/dev/null | dig_txt_parse
+}
+
+# "dig +short A <name>" output (CNAME hops end in ".", then addresses) ->
+# "<service>\t<cname target>\t<resolves 0|1>" when any hop is a third-party
+# service known for takeovers; nothing otherwise. Every hop is checked, not
+# only the first. resolves=0 (the chain ends without an address) is the
+# dangling case that matters; a CNAME that still resolves is only inventory.
+takeover_assess() {   # $1 = dig +short A output
+  local hop svc="" tgt="" res=0
+  while IFS= read -r hop; do
+    case "$hop" in
+      ''|';'*) continue ;;   # blank / dig error comment (timeout etc.)
+      *[!0-9.]*) [ -z "$svc" ] && { svc="$(dns_takeover_fingerprint "${hop%.}")"; [ -n "$svc" ] && tgt="${hop%.}"; } ;;
+      *) res=1 ;;
+    esac
+  done <<EOF
+$1
+EOF
+  [ -n "$svc" ] && printf '%s\t%s\t%s\n' "$svc" "$tgt" "$res"
+  return 0
+}
+
 # ---- (A) unauthenticated service checks -------------------------------------
 run_svc_checks_stage() {
   hdr "Stage SVC — unauthenticated service checks (read-only)"
@@ -5664,14 +6218,14 @@ run_svc_checks_stage() {
     local st; st="$(audited_capture "svc-check $2" "$1" "$CURL_BIN" -sS -k --max-time "$([ "$SVC_HOST_TIMEOUT" -gt 0 ] && echo "$SVC_HOST_TIMEOUT" || echo 10)" -o "$3" -w '%{http_code}' "$1")"
     printf '%s' "${st:-000}"
   }
-  local hp sv host port out st body
+  local hp sv host port out st body nfs_done=""
   while IFS="$(printf '\t')" read -r hp sv; do
     [ -n "$hp" ] || continue
     host="${hp%:*}"; port="${hp##*:}"; host="${host#[}"; host="${host%]}"
     [ -n "$port" ] || continue
     case "$port" in
       3306)  out="$(_svcnmap "$host" "$port" mysql-empty-password mysql)"
-        if printf '%s' "$out" | grep -qiE 'has empty password|empty password'; then
+        if mysql_empty_password "$out"; then
           net_finding "$NUCLEI_SVC_JSON" "svc-check" "mysql-empty-password" "critical" "$host" "$port" \
             "MySQL accessible with an empty password" \
             "A MySQL account (often root) accepts an empty password, so anyone who can reach the port has direct database access — reading, modifying or dumping all data." \
@@ -5680,7 +6234,7 @@ run_svc_checks_stage() {
           hit=$((hit+1)); warn "service checks: MySQL empty password on $host:$port (ACT ON THIS)."
         fi ;;
       1433)  out="$(_svcnmap "$host" "$port" ms-sql-empty-password mssql)"
-        if printf '%s' "$out" | grep -qiE 'login success|empty password'; then
+        if mssql_empty_password "$out"; then
           net_finding "$NUCLEI_SVC_JSON" "svc-check" "mssql-empty-password" "critical" "$host" "$port" \
             "MSSQL accessible with an empty password" \
             "A Microsoft SQL Server login (often sa) accepts an empty password, giving an attacker full database access and, via xp_cmdshell, often code execution on the host." \
@@ -5689,7 +6243,7 @@ run_svc_checks_stage() {
           hit=$((hit+1)); warn "service checks: MSSQL empty password on $host:$port (ACT ON THIS)."
         fi ;;
       6379)  out="$(_svcnmap "$host" "$port" redis-info redis)"
-        if printf '%s' "$out" | grep -qiE 'redis_version|Version|uptime'; then
+        if grep -qiE 'redis_version|Version|uptime' <<< "$out"; then
           net_finding "$NUCLEI_SVC_JSON" "svc-check" "redis-no-auth" "high" "$host" "$port" \
             "Redis reachable without authentication" \
             "The Redis server answered INFO without a password, so anyone who can reach it can read and overwrite all keys, and often achieve code execution (e.g. writing an SSH key or cron job via CONFIG/SAVE)." \
@@ -5698,7 +6252,7 @@ run_svc_checks_stage() {
           hit=$((hit+1)); warn "service checks: Redis no-auth on $host:$port (ACT ON THIS)."
         fi ;;
       27017|27018)  out="$(_svcnmap "$host" "$port" mongodb-info mongodb)"
-        if printf '%s' "$out" | grep -qiE 'MongoDB Build info|buildEnvironment|gitVersion|ok = true'; then
+        if grep -qiE 'MongoDB Build info|buildEnvironment|gitVersion|ok = true' <<< "$out"; then
           net_finding "$NUCLEI_SVC_JSON" "svc-check" "mongodb-no-auth" "high" "$host" "$port" \
             "MongoDB reachable without authentication" \
             "The MongoDB server returned build/server information without credentials, indicating authentication is not enforced — databases can be listed, read and modified by anyone who can reach the port." \
@@ -5717,18 +6271,21 @@ run_svc_checks_stage() {
           hit=$((hit+1)); warn "service checks: Elasticsearch open on $host:$port (ACT ON THIS)."
         fi ;;
       2049|111)  out=""
+        # one NFS check per host (111 and 2049 are the same exports list)
+        case " $nfs_done " in *" $host "*) continue ;; esac
+        nfs_done="$nfs_done $host"
         if [ -n "${SHOWMOUNT_BIN:-}" ]; then out="$(audited_capture "svc-check nfs" "$host" "$SHOWMOUNT_BIN" -e "$host")"
         else out="$(_svcnmap "$host" "$port" nfs-showmount nfs)"; fi
-        if printf '%s' "$out" | grep -qE '/[^ ]+' && ! printf '%s' "$out" | grep -qi 'clnt_create\|RPC: '; then
+        if nfs_exports_listed "$out"; then
           net_finding "$NUCLEI_SVC_JSON" "svc-check" "nfs-exports" "medium" "$host" "$port" \
             "NFS exports are enumerable" \
             "The host exports NFS shares that can be listed remotely. Overly broad exports (e.g. * or a wide subnet, no_root_squash) let an attacker mount and read/write the data." \
             "Export only to specific trusted hosts, enable root_squash, use NFSv4 with Kerberos where possible, and firewall the NFS/portmapper ports." \
-            "showmount -e / nfs-showmount against $host" "$(printf '%s' "$out" | grep -E '/' | head -6 | tr '\n' ' ')" "CWE-732"
+            "showmount -e / nfs-showmount against $host" "$(printf '%s\n' "$out" | grep -E '^[|_[:space:]]*/' | head -6 | tr '\n' ' ')" "CWE-732"
           hit=$((hit+1)); warn "service checks: NFS exports listable on $host."
         fi ;;
       21)  out="$(_svcnmap "$host" "$port" ftp-anon ftp)"
-        if printf '%s' "$out" | grep -qi 'Anonymous FTP login allowed'; then
+        if grep -qi 'Anonymous FTP login allowed' <<< "$out"; then
           net_finding "$NUCLEI_SVC_JSON" "svc-check" "ftp-anon" "medium" "$host" "$port" \
             "Anonymous FTP login allowed" \
             "The FTP server accepts the anonymous account, so anyone can connect and read (and sometimes upload) files without credentials." \
@@ -5737,7 +6294,7 @@ run_svc_checks_stage() {
           hit=$((hit+1)); warn "service checks: anonymous FTP on $host:$port."
         fi ;;
       5900|5901|5902|5903)  out="$(_svcnmap "$host" "$port" vnc-info vnc)"
-        if printf '%s' "$out" | grep -qiE 'none.*\(1\)|security type.*none|Authentication.*disabled'; then
+        if grep -qiE 'none.*\(1\)|security type.*none|Authentication.*disabled' <<< "$out"; then
           net_finding "$NUCLEI_SVC_JSON" "svc-check" "vnc-no-auth" "high" "$host" "$port" \
             "VNC accessible without authentication" \
             "The VNC service offers a 'None' security type, so an attacker can open a remote desktop session with no password and control the machine." \
@@ -5746,12 +6303,12 @@ run_svc_checks_stage() {
           hit=$((hit+1)); warn "service checks: VNC without auth on $host:$port (ACT ON THIS)."
         fi ;;
       3389)  out="$(_svcnmap "$host" "$port" rdp-enum-encryption rdp)"
-        if printf '%s' "$out" | grep -qi 'rdp-enum-encryption' && ! printf '%s' "$out" | grep -qiE 'CredSSP.*SUPPORTED|NLA.*(required|supported)'; then
+        if rdp_nla_not_required "$out"; then
           net_finding "$NUCLEI_SVC_JSON" "svc-check" "rdp-no-nla" "medium" "$host" "$port" \
             "RDP reachable without Network Level Authentication (NLA)" \
             "The RDP service does not require NLA, so authentication happens after a session is established. This widens exposure to pre-auth RDP vulnerabilities (e.g. BlueKeep-class) and credential-less probing." \
             "Require NLA (CredSSP), keep the host patched, and restrict RDP to a VPN/jump host rather than exposing TCP/3389." \
-            "nmap --script rdp-enum-encryption against $host:$port" "$(printf '%s' "$out" | grep -iE 'rdp|nla|credssp|protocol' | head -5 | tr '\n' ' ')" "CWE-287"
+            "nmap --script rdp-enum-encryption against $host:$port" "$(printf '%s' "$out" | grep -iE 'credssp|native rdp|ssl:|rdstls' | head -6 | tr '\n' ' ')" "CWE-287"
           hit=$((hit+1)); warn "service checks: RDP without NLA on $host:$port."
         fi ;;
       2375|2376)  body="$SVC_DIR/docker_${host}_${port}.body"
@@ -5807,7 +6364,7 @@ run_svc_checks_stage() {
           hit=$((hit+1)); warn "service checks: kubelet pod-list indicators on $host:$port."
         fi ;;
       22)  out="$(_svcnmap "$host" "$port" ssh2-enum-algos,ssh-auth-methods ssh)"
-        if printf '%s' "$out" | grep -qiE 'diffie-hellman-group1-sha1|diffie-hellman-group-exchange-sha1|ssh-dss|arcfour|3des-cbc|aes[0-9]+-cbc|hmac-md5|hmac-sha1($|[^-])|hmac-sha1-96'; then
+        if grep -qiE 'diffie-hellman-group1-sha1|diffie-hellman-group-exchange-sha1|ssh-dss|arcfour|3des-cbc|aes[0-9]+-cbc|hmac-md5|hmac-sha1($|[^-])|hmac-sha1-96' <<< "$out"; then
           net_finding "$NUCLEI_SVC_JSON" "svc-check" "ssh-weak-algorithms" "low" "$host" "$port" \
             "SSH offers weak algorithms" \
             "The SSH server advertises deprecated key-exchange, cipher or MAC algorithms (e.g. SHA-1 KEX, CBC ciphers, DSA keys, HMAC-MD5/SHA1). These weaken the session's confidentiality/integrity guarantees." \
@@ -5876,67 +6433,107 @@ run_dns_checks_stage() {
   fi
   : > "$NUCLEI_DNS_JSON"
   info "DNS checks: ${#DOMAINS[@]} domain(s) — SPF / DMARC / DKIM, AXFR per nameserver, dangling-CNAME takeover. Read-only lookups."
-  local hit=0 d txt dmarc sel found_dkim ns axfr tgt
+  local hit=0 d dmarc sel found_dkim ns axfr tgt
 
   for d in "${DOMAINS[@]}"; do
     # --exclude by domain name too (a do-not-touch host list may name a domain).
     is_excluded "$d" && { dbg "dns: $d excluded"; continue; }
 
     # ---- SPF ----
-    txt="$(audited_capture "dns-spf" "$d" "$DIG_BIN" +short TXT "$d" 2>/dev/null | tr -d '"')"
-    local spf; spf="$(printf '%s\n' "$txt" | grep -i 'v=spf1' | head -1)"
-    if [ -z "$spf" ]; then
-      net_finding "$NUCLEI_DNS_JSON" "dns-check" "spf-missing" "medium" "$d" "" \
-        "SPF record missing" \
-        "The domain publishes no SPF (v=spf1) record, so receivers have no sender policy to check and the domain is easier to spoof in phishing." \
-        "Publish an SPF TXT record listing authorized senders and ending in -all (hard fail) or ~all (soft fail)." \
-        "dig +short TXT $d" "no v=spf1 record returned" "CWE-290"
-      hit=$((hit+1))
-    elif printf '%s' "$spf" | grep -qiE '(^|[^-~?])\+?all'; then
-      net_finding "$NUCLEI_DNS_JSON" "dns-check" "spf-permissive-all" "high" "$d" "" \
-        "SPF record ends in +all (any host may send)" \
-        "The SPF record uses +all, which authorizes every host on the internet to send mail as this domain — effectively no protection against spoofing." \
-        "Replace +all with -all (or ~all) and enumerate only the legitimate senders." \
-        "dig +short TXT $d" "$spf" "CWE-290"
-      hit=$((hit+1))
-    elif ! printf '%s' "$spf" | grep -qiE '[~-]all'; then
-      net_finding "$NUCLEI_DNS_JSON" "dns-check" "spf-no-all" "low" "$d" "" \
-        "SPF record has no restrictive 'all' mechanism" \
-        "The SPF record does not end in -all or ~all, so hosts not listed are neither rejected nor soft-failed, weakening spoofing protection." \
-        "End the SPF record with -all (hard fail) or ~all (soft fail)." \
-        "dig +short TXT $d" "$spf" "CWE-290"
-      hit=$((hit+1))
+    # Full dig (status + answer) instead of +short: an empty answer only means
+    # "no record" when the server said NOERROR/NXDOMAIN. A timeout or SERVFAIL
+    # is a failed lookup and is reported as "not assessed", never as missing.
+    local res st recs spf sv
+    res="$(dns_txt "dns-spf" "$d")"; st="${res%%
+*}"; recs="$(printf '%s\n' "$res" | sed 1d)"
+    if [ "$st" = NXDOMAIN ]; then
+      warn "DNS checks: $d does not exist (NXDOMAIN) — SPF/DMARC/DKIM/AXFR skipped for it."
+      alert fallback "DNS checks: $d returned NXDOMAIN — email/DNS checks skipped for it."
+      continue
+    fi
+    if [ "$st" != NOERROR ]; then
+      warn "DNS checks: TXT lookup for $d failed ($st) — SPF not assessed (not reported as missing)."
+      alert fallback "DNS checks: TXT lookup for $d failed ($st); SPF not assessed."
+    else
+      sv="$(spf_verdict "$recs")"
+      spf="$(printf '%s\n' "$recs" | grep -iE '^[[:space:]]*v=spf1' | head -3 | tr '\n' ' ')"
+      case "$sv" in
+        missing)
+          net_finding "$NUCLEI_DNS_JSON" "dns-check" "spf-missing" "medium" "$d" "" \
+            "SPF record missing" \
+            "The domain publishes no SPF (v=spf1) record, so receivers have no sender policy to check and the domain is easier to spoof in phishing." \
+            "Publish an SPF TXT record listing authorized senders and ending in -all (hard fail) or ~all (soft fail)." \
+            "dig TXT $d" "status NOERROR, no v=spf1 record returned" "CWE-290"
+          hit=$((hit+1)) ;;
+        multiple)
+          net_finding "$NUCLEI_DNS_JSON" "dns-check" "spf-multiple" "medium" "$d" "" \
+            "Multiple SPF records (SPF permerror)" \
+            "The domain publishes more than one v=spf1 record. RFC 7208 treats this as a permanent error, so receivers may ignore SPF for the domain entirely." \
+            "Merge the records into a single v=spf1 TXT record." \
+            "dig TXT $d" "$spf" "CWE-290"
+          hit=$((hit+1)) ;;
+        permissive)
+          net_finding "$NUCLEI_DNS_JSON" "dns-check" "spf-permissive-all" "high" "$d" "" \
+            "SPF record ends in +all (any host may send)" \
+            "The SPF record uses +all (or a bare 'all'), which authorizes every host on the internet to send mail as this domain — effectively no protection against spoofing." \
+            "Replace +all with -all (or ~all) and enumerate only the legitimate senders." \
+            "dig TXT $d" "$spf" "CWE-290" "confirmed"
+          hit=$((hit+1)) ;;
+        neutral|noall)
+          net_finding "$NUCLEI_DNS_JSON" "dns-check" "spf-no-all" "low" "$d" "" \
+            "SPF record has no restrictive 'all' mechanism" \
+            "The SPF record ends in $([ "$sv" = neutral ] && echo "?all (neutral)" || echo "no 'all' mechanism"), so hosts not listed are neither rejected nor soft-failed, weakening spoofing protection." \
+            "End the SPF record with -all (hard fail) or ~all (soft fail)." \
+            "dig TXT $d" "$spf" "CWE-290"
+          hit=$((hit+1)) ;;
+        *) dbg "dns: SPF for $d: $sv" ;;   # ok / redirect= (policy lives at the redirect target)
+      esac
     fi
 
     # ---- DMARC ----
-    dmarc="$(audited_capture "dns-dmarc" "_dmarc.$d" "$DIG_BIN" +short TXT "_dmarc.$d" 2>/dev/null | tr -d '"' | grep -i 'v=DMARC1' | head -1)"
-    if [ -z "$dmarc" ]; then
-      net_finding "$NUCLEI_DNS_JSON" "dns-check" "dmarc-missing" "medium" "$d" "" \
-        "DMARC record missing" \
-        "The domain publishes no DMARC policy, so receivers get no instruction on how to handle SPF/DKIM failures and the domain owner gets no visibility into abuse." \
-        "Publish a _dmarc TXT record, starting at p=none with rua reporting, then move to p=quarantine and p=reject once senders are aligned." \
-        "dig +short TXT _dmarc.$d" "no v=DMARC1 record returned" "CWE-290"
-      hit=$((hit+1))
-    elif printf '%s' "$dmarc" | grep -qiE 'p=none'; then
-      net_finding "$NUCLEI_DNS_JSON" "dns-check" "dmarc-policy-none" "low" "$d" "" \
-        "DMARC policy is p=none (monitor only)" \
-        "The DMARC policy is p=none, which only monitors — it does not tell receivers to quarantine or reject spoofed mail, so the domain can still be abused." \
-        "After confirming legitimate mail is aligned, move the policy to p=quarantine and then p=reject." \
-        "dig +short TXT _dmarc.$d" "$dmarc" "CWE-290"
-      hit=$((hit+1))
+    local dmarc pol
+    res="$(dns_txt "dns-dmarc" "_dmarc.$d")"; st="${res%%
+*}"
+    if [ "$st" != NOERROR ] && [ "$st" != NXDOMAIN ]; then
+      warn "DNS checks: DMARC lookup for _dmarc.$d failed ($st) — DMARC not assessed."
+      alert fallback "DNS checks: DMARC lookup for $d failed ($st); DMARC not assessed."
+    else
+      dmarc="$(printf '%s\n' "$res" | sed 1d | grep -iE '^[[:space:]]*v=DMARC1' | head -1)"
+      pol="$(dmarc_policy "$dmarc")"
+      if [ -z "$dmarc" ]; then
+        net_finding "$NUCLEI_DNS_JSON" "dns-check" "dmarc-missing" "medium" "$d" "" \
+          "DMARC record missing" \
+          "The domain publishes no DMARC policy, so receivers get no instruction on how to handle SPF/DKIM failures and the domain owner gets no visibility into abuse." \
+          "Publish a _dmarc TXT record, starting at p=none with rua reporting, then move to p=quarantine and p=reject once senders are aligned." \
+          "dig TXT _dmarc.$d" "status $st, no v=DMARC1 record returned" "CWE-290"
+        hit=$((hit+1))
+      elif [ "$pol" = none ]; then
+        net_finding "$NUCLEI_DNS_JSON" "dns-check" "dmarc-policy-none" "low" "$d" "" \
+          "DMARC policy is p=none (monitor only)" \
+          "The DMARC policy is p=none, which only monitors — it does not tell receivers to quarantine or reject spoofed mail, so the domain can still be abused." \
+          "After confirming legitimate mail is aligned, move the policy to p=quarantine and then p=reject." \
+          "dig TXT _dmarc.$d" "$dmarc" "CWE-290"
+        hit=$((hit+1))
+      fi
     fi
 
     # ---- DKIM (informational; a custom selector may exist) ----
+    local dk_fail=0
     found_dkim=0
     for sel in $DNS_DKIM_SELECTORS; do
-      if audited_capture "dns-dkim" "$sel._domainkey.$d" "$DIG_BIN" +short TXT "$sel._domainkey.$d" 2>/dev/null | grep -qiE 'v=DKIM1|p='; then found_dkim=1; break; fi
+      res="$(dns_txt "dns-dkim" "$sel._domainkey.$d")"; st="${res%%
+*}"
+      case "$st" in NOERROR|NXDOMAIN) : ;; *) dk_fail=$((dk_fail+1)) ;; esac
+      if grep -qiE 'v=DKIM1|(^|;)[[:space:]]*p=' <<< "$(printf '%s\n' "$res" | sed 1d)"; then found_dkim=1; break; fi
     done
-    if [ "$found_dkim" -eq 0 ]; then
+    if [ "$found_dkim" -eq 0 ] && [ "$dk_fail" -gt 0 ]; then
+      warn "DNS checks: $dk_fail DKIM selector lookup(s) for $d failed — DKIM not assessed."
+    elif [ "$found_dkim" -eq 0 ]; then
       net_finding "$NUCLEI_DNS_JSON" "dns-check" "dkim-not-found" "low" "$d" "" \
         "No DKIM record found on common selectors" \
         "No DKIM key was found on the common selectors probed ($DNS_DKIM_SELECTORS). Without DKIM, DMARC alignment relies on SPF alone. NOTE: the domain may use a custom selector not in this list." \
         "Publish a DKIM key and sign outbound mail; verify which selector your mail provider uses." \
-        "dig +short TXT <selector>._domainkey.$d (common selectors)" "no DKIM record on: $DNS_DKIM_SELECTORS" "CWE-290" "verify"
+        "dig TXT <selector>._domainkey.$d (common selectors)" "no DKIM record on: $DNS_DKIM_SELECTORS" "CWE-290" "verify"
       hit=$((hit+1))
     fi
 
@@ -5946,9 +6543,9 @@ run_dns_checks_stage() {
       axfr="$(audited_capture "dns-axfr" "$d@$ns" "$DIG_BIN" +time=5 +tries=1 AXFR "$d" "@$ns" 2>/dev/null)"
       # A successful transfer returns the SOA plus multiple records; failures say
       # "Transfer failed", "connection timed out", "communications error", or print nothing.
-      if printf '%s' "$axfr" | grep -qiE '[[:space:]]SOA[[:space:]]' \
+      if grep -qiE '[[:space:]]SOA[[:space:]]' <<< "$axfr" \
          && [ "$(printf '%s\n' "$axfr" | grep -cE '[[:space:]](A|AAAA|CNAME|MX|NS|TXT|SOA)[[:space:]]')" -ge 2 ] \
-         && ! printf '%s' "$axfr" | grep -qiE 'Transfer failed|communications error|connection timed out|REFUSED'; then
+         && ! grep -qiE 'Transfer failed|communications error|connection timed out|REFUSED' <<< "$axfr"; then
         net_finding "$NUCLEI_DNS_JSON" "dns-check" "dns-zone-transfer" "high" "$d" "" \
           "DNS zone transfer (AXFR) allowed on $ns" \
           "The authoritative nameserver $ns allowed a full zone transfer of $d to an arbitrary client, disclosing every record in the zone (internal hostnames, mail/VPN infrastructure, etc.) — a detailed map for an attacker." \
@@ -5969,21 +6566,35 @@ EOF
   for f in "${SUBS_ALL:-}" "${SUBS_INSCOPE_HOSTS:-}"; do [ -s "$f" ] && { subsrc="$f"; break; }; done
   if [ -n "$subsrc" ]; then
     local cand="$DNS_DIR/takeover_candidates.txt"; : > "$cand"
-    local name cn svc
+    local name chain ta svc cn res
     while IFS= read -r name; do
       name="$(printf '%s' "$name" | awk '{print $1}')"; [ -n "$name" ] || continue
       is_excluded "$name" && continue
-      cn="$(audited_capture "dns-cname" "$name" "$DIG_BIN" +short CNAME "$name" 2>/dev/null | head -1 | sed 's/\.$//')"
-      [ -n "$cn" ] || continue
-      svc="$(dns_takeover_fingerprint "$cn")"
-      [ -n "$svc" ] || continue
+      # Whole chain (every CNAME hop + final addresses), not just the first hop.
+      chain="$(audited_capture "dns-cname" "$name" "$DIG_BIN" +time=5 +tries=2 +short A "$name" 2>/dev/null)"
+      ta="$(takeover_assess "$chain")"
+      [ -n "$ta" ] || continue
+      svc="$(printf '%s' "$ta" | cut -f1)"; cn="$(printf '%s' "$ta" | cut -f2)"; res="$(printf '%s' "$ta" | cut -f3)"
       printf '%s\n' "$name" >> "$cand"
-      net_finding "$NUCLEI_DNS_JSON" "dns-check" "dns-dangling-cname" "medium" "$name" "" \
-        "Potential subdomain takeover — CNAME to $svc" \
-        "$name is a CNAME to $cn ($svc). If that target resource is unclaimed/deleted, an attacker can register it and serve content from your subdomain. VERIFY whether the target is actually claimed before reporting as confirmed." \
-        "Remove the dangling CNAME, or (re)claim the target resource at $svc. Audit DNS for records pointing at decommissioned services." \
-        "dig +short CNAME $name" "$name -> $cn ($svc)" "CWE-350" "verify"
-      hit=$((hit+1)); warn "DNS checks: potential takeover — $name -> $cn ($svc) [verify]."
+      if [ "$res" = 0 ]; then
+        # The chain ends without an address: the third-party resource is gone,
+        # which is the precondition for a takeover. Still "verify" until nuclei
+        # (below) or a manual claim test proves it.
+        net_finding "$NUCLEI_DNS_JSON" "dns-check" "dns-dangling-cname" "medium" "$name" "" \
+          "Potential subdomain takeover — dangling CNAME to $svc" \
+          "$name is a CNAME to $cn ($svc) and that target does not resolve to any address. If the resource at $svc is unclaimed or deleted, an attacker can register it and serve content from your subdomain. VERIFY whether the target can actually be claimed before reporting it as confirmed." \
+          "Remove the dangling CNAME, or (re)claim the target resource at $svc. Audit DNS for records pointing at decommissioned services." \
+          "dig +short A $name" "$(printf '%s' "$chain" | tr '\n' ' ') (no address at the end of the chain)" "CWE-350" "verify"
+        hit=$((hit+1)); warn "DNS checks: dangling CNAME — $name -> $cn ($svc) does not resolve [verify]."
+      else
+        # Resolves fine: an ordinary CDN/SaaS CNAME. Recorded as inventory (info)
+        # so the takeover templates still run on it, but not as a risk.
+        net_finding "$NUCLEI_DNS_JSON" "dns-check" "dns-third-party-cname" "info" "$name" "" \
+          "CNAME to third-party service ($svc)" \
+          "$name is a CNAME to $cn ($svc), which currently resolves. No takeover is indicated; listed so the hosting dependency is visible." \
+          "Keep the record only while the $svc resource is in use; remove it when the resource is decommissioned." \
+          "dig +short A $name" "$(printf '%s' "$chain" | tr '\n' ' ')" "CWE-350" "observed (resolves)"
+      fi
     done < "$subsrc"
     # Confirm with nuclei takeover templates when nuclei is available.
     if [ -s "$cand" ] && [ -n "${NUCLEI_BIN:-}" ] && [ "$SKIP_NUCLEI" -ne 1 ]; then
@@ -6004,6 +6615,26 @@ for l in open(sys.argv[1], errors="replace"):
     except Exception: continue
     o["esm_basis"]="dns-check"; o["esm_verdict"]="confirmed (takeover)"; o["esm_recheck"]="n/a"
     sys.stdout.write(json.dumps(o)+"\n")
+PYEOF
+      fi
+      # A confirmed takeover replaces its own "potential"/inventory record, so
+      # the same subdomain is not listed twice at two severities.
+      if [ -s "$tko" ] && have python3; then
+        python3 -I - "$NUCLEI_DNS_JSON" <<'PYEOF' 2>/dev/null || true
+import sys, json, re
+p = sys.argv[1]
+rows = [l for l in open(p, errors="replace").read().splitlines() if l.strip()]
+recs = []
+for l in rows:
+    try: recs.append(json.loads(l))
+    except Exception: pass
+def hn(o):
+    v = str(o.get("host") or o.get("matched-at") or "").lower()
+    v = re.sub(r"^[a-z0-9+.-]+://", "", v); return re.split(r"[/:?#]", v)[0].rstrip(".")
+conf = {hn(o) for o in recs if o.get("esm_verdict") == "confirmed (takeover)"}
+keep = [o for o in recs if not (o.get("template-id") in ("dns-dangling-cname", "dns-third-party-cname") and hn(o) in conf)]
+with open(p, "w") as fh:
+    for o in keep: fh.write(json.dumps(o) + "\n")
 PYEOF
       fi
     fi
@@ -6907,6 +7538,17 @@ def add(cid, target, host, port, detail, source):
                 "port": str(port), "detail": detail, "description": desc, "remediation": rem, "source": source})
 isip = lambda h: re.match(r"^\d+\.\d+\.\d+\.\d+$", h or "") is not None or ":" in (h or "")
 now = datetime.datetime.now(datetime.timezone.utc)
+# Extra protocol versions from the ztls pass (SSL 3.0 support), keyed host:port.
+import os
+zvers = {}
+zf = os.environ.get("X_TLSX_ZTLS", "")
+if zf and os.path.isfile(zf):
+    for l in open(zf, errors="replace"):
+        try: z = json.loads(l)
+        except Exception: continue
+        if not z.get("probe_status"): continue
+        zk = "%s:%s" % (z.get("host") or z.get("ip") or "", z.get("port") or "")
+        zvers.setdefault(zk, set()).update(v.lower() for v in (z.get("version_enum") or []))
 seen = set()
 try:
     lines = open(tj, errors="replace").read().splitlines()
@@ -6921,6 +7563,7 @@ for l in lines:
     if t in seen: continue
     seen.add(t)
     vers = [v.lower() for v in (o.get("version_enum") or ([o["tls_version"]] if o.get("tls_version") else []))]
+    vers += sorted(v for v in zvers.get(t, ()) if v not in vers)
     if "ssl30" in vers: add("tls-sslv3", t, host, port, "accepts SSL 3.0", "tlsx")
     leg = [v for v in ("tls10", "tls11") if v in vers]
     if leg: add("tls-legacy", t, host, port, "accepts " + ", ".join(v.replace("tls1", "TLS 1.") for v in leg), "tlsx")
@@ -6956,6 +7599,13 @@ for f in hx:
         hseen.add(url)
         h = {str(k).lower().replace("-", "_"): str(v) for k, v in (o.get("header") or {}).items()}
         if not h: continue
+        # v4.17.1: httpx follows redirects, so these headers belong to the LAST
+        # page. When that page is on another host (an SSO / IdP / vendor site),
+        # its headers say nothing about this URL: skip rather than mis-attribute.
+        fu = o.get("final_url") or ""
+        hn_ = lambda u: (re.match(r"^[a-z]+://(\[[^]]+\]|[^/:?#]+)", u.lower()) or [None, ""])[1]
+        if fu and hn_(fu) and hn_(fu) != hn_(url):
+            continue
         try: sc = int(o.get("status_code") or 0)
         except Exception: sc = 0
         host = o.get("host") or ""; port = o.get("port") or ""
@@ -7018,14 +7668,23 @@ else
       -c "$TLSX_C" -timeout 5 -retry 1 -o "$TLSX_JSON" )
     [ -n "$TLSX_DELAY" ] && tlsx_cmd+=( -delay "$TLSX_DELAY" )
     [ "$TLS_CIPHERS" -eq 1 ] && tlsx_cmd+=( -ce -ct insecure,weak -cec 5 )
-    if exec_logged "tlsx TLS checks ($TLSN targets)" "$TLS_DIR/tlsx.err" "${tlsx_cmd[@]}"; then
-      mark_done tls
-    else
-      warn "tlsx exited non-zero (see $TLS_DIR/tlsx.err); using whatever it wrote."
-    fi
+    _tls_ok=1
+    exec_logged "tlsx TLS checks ($TLSN targets)" "$TLS_DIR/tlsx.err" "${tlsx_cmd[@]}" \
+      || { _tls_ok=0; warn "tlsx exited non-zero (see $TLS_DIR/tlsx.err); using whatever it wrote."; }
+    # v4.17.1: tlsx's default client (Go crypto/tls) cannot speak SSL 3.0, so
+    # its version list can never show SSLv3. A second, version-only pass with
+    # the zcrypto client (-sm ztls, supports SSL 3.0 … TLS 1.2) is merged into
+    # the protocol checks; TLS 1.3 still comes from the first pass.
+    rm -f "$TLSX_ZTLS_JSON"
+    tlsx_z=( "$TLSX_BIN" -l "$TLS_TARGETS" -json -silent -duc -nc -sm ztls -tv -ve
+      -c "$TLSX_C" -timeout 5 -retry 1 -o "$TLSX_ZTLS_JSON" )
+    [ -n "$TLSX_DELAY" ] && tlsx_z+=( -delay "$TLSX_DELAY" )
+    exec_logged "tlsx legacy-protocol pass, ztls ($TLSN targets)" "$TLS_DIR/tlsx.err" "${tlsx_z[@]}" \
+      || warn "tlsx ztls pass exited non-zero; SSLv3 detection relies on the first pass only."
+    [ "$_tls_ok" -eq 1 ] && mark_done tls
   fi
   _hx=(); for _f in "${HTTPX_JSON:-}" "${HTTPX_SUBS_JSON:-}"; do [ -s "$_f" ] && _hx+=( "$_f" ); done
-  set -- $(build_checks "$TLSX_JSON" "$CHECKS_JSON" "$CHECKS_TSV" ${_hx[@]+"${_hx[@]}"} 2>>"$TLS_DIR/tlsx.err")
+  set -- $(X_TLSX_ZTLS="$TLSX_ZTLS_JSON" build_checks "$TLSX_JSON" "$CHECKS_JSON" "$CHECKS_TSV" ${_hx[@]+"${_hx[@]}"} 2>>"$TLS_DIR/tlsx.err")
   CHK_TLS_HOSTS="${1:-0}"; CHK_TLS="${2:-0}"; CHK_HDR="${3:-0}"; CHK_SEV="${4:-}"
   set --
   ok "TLS checks: $CHK_TLS issue(s) on $CHK_TLS_HOSTS TLS port(s); header checks: $CHK_HDR issue(s) -> $CHECKS_TSV${CHK_SEV:+ ($CHK_SEV)}"

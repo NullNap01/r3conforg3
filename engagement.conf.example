@@ -1,0 +1,57 @@
+# r3conforg3 engagement config — template (v4.17)
+#
+# Copy this file (e.g. cp engagement.conf.example acme.conf), fill it in, then:
+#   bash r3conforg3.sh acme.conf --show-plan     # what would run (no scanning)
+#   bash r3conforg3_tui.sh acme.conf             # run it with the dashboard
+#   bash r3conforg3.sh acme.conf --mode quick    # command-line flags always win
+#
+# Format: key = value, one per line. key = a long flag name without the dashes.
+# Lines starting with # are comments. The file is read as data, never executed.
+# Relative file paths are taken from THIS file's folder.
+# On/off settings take on/off (yes/no, true/false, 1/0 also work).
+#
+# NOT allowed here (command line only): resume, force, dry-run, install-deps.
+# NO SECRETS here: API keys (NVD_API_KEY, WPSCAN_API_TOKEN) go in key.config.
+
+# ---- required ---------------------------------------------------------------
+client      = acme                  # prefixes every output folder
+
+# ---- where and how much -----------------------------------------------------
+profile     = internal              # internal (LAN) | external (internet-facing)
+mode        = standard              # quick | standard | thorough | stealth
+
+# ---- scope (at least one of targets / target / input) -----------------------
+targets     = scope.txt             # file: one IP / CIDR / hostname per line
+# target    = 10.0.0.0/24           # or bare targets (repeatable, comma list ok)
+# input     = existing_nmap.xml     # or reuse an nmap XML (skips the nmap stage)
+# exclude   = donottouch.txt        # do-not-touch list, enforced at every stage
+# domains   = acme.com, acme.net    # EXTERNAL only: passive subdomain discovery
+
+# ---- environment ------------------------------------------------------------
+# interface = eth0                  # default: first physical interface with an IP
+# output    = recon_out             # default: current folder
+
+# ---- report details ---------------------------------------------------------
+# engagement    = ACME External Assessment 2026
+# client-name   = ACME Corporation
+# assessor      = Your Firm
+# scope-summary = 3 public /28 ranges and acme.com
+
+# ---- optional extras (all off unless set) -----------------------------------
+# nvd-cves        = on              # online NVD CVE matching in the report
+# content-scan    = on              # feroxbuster directory brute-force (loud)
+# crawl-to-nuclei = on              # DAST: sends attack payloads — authorized scope only
+# tcp-all         = on              # all 65535 TCP ports
+# allow-public    = on              # internal profile: permit public targets
+# allow-private   = on              # external profile: permit RFC1918 targets
+
+# ---- turn a default stage off -----------------------------------------------
+# udp-scan        = off
+# js-scan         = off
+# default-login   = off             # lockout-sensitive accounts in scope
+# cms-scan        = off
+
+# ---- rate tuning (the profile sets sensible defaults) -----------------------
+# naabu-rate      = 500             # port-scan packets/sec
+# rl              = 25              # nuclei requests/sec
+# httpx-rl        = 50              # httpx requests/sec

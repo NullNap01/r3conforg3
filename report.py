@@ -241,12 +241,18 @@ def iter_json(path):
             yield o
 
 SEV_ORDER = ["critical", "high", "medium", "low", "info", "unknown"]
-VERDICTS = ["confirmed (default login)", "confirmed (secret)", "confirmed (takeover)", "confirmed (enumerated)", "secret (unverified)", "confirmed", "needs manual check", "verify", "version-match (verify)", "unverified (content)", "not reproduced", "detected", "default page (exposed)"]
+VERDICTS = ["confirmed (default login)", "confirmed (secret)", "confirmed (takeover)", "confirmed (enumerated)", "secret (unverified)", "confirmed", "needs manual check", "verify", "version-match (verify)", "unverified (content)", "not reproduced", "detected", "default page (exposed)", "observed (resolves)"]
 
 def ordered_verdicts(vc):
     # Preferred order first, then any verdict present but not pre-listed, so a
     # new verdict string is never silently dropped from the rollups.
     return [v for v in VERDICTS if vc.get(v)] + sorted(k for k in vc if vc.get(k) and k not in VERDICTS)
+# v4.17.1: verdicts that mean "the issue itself is not established yet". These
+# findings stay in every list and count, but they do not set the overall
+# rating — one flaky critical must not make the whole report read "Critical".
+UNCONFIRMED = {"not reproduced", "needs manual check", "verify", "version-match (verify)", "unverified (content)"}
+_rated = {s: 0 for s in SEV_ORDER}          # findings that set the rating
+_unconf = {s: 0 for s in SEV_ORDER}         # findings listed but not rated
 findings = {s: [] for s in SEV_ORDER}       # main-scope findings
 subs_can = {s: [] for s in SEV_ORDER}       # subdomain-scope findings (canonical)
 vcounts = {}
@@ -285,6 +291,8 @@ for rec in canonical:
             "dupes": rec.get("dupes", 1)}
     if not is_subs and rec.get("verdict"):
         vcounts[rec["verdict"]] = vcounts.get(rec["verdict"], 0) + 1
+    if (rec.get("verdict") or "") in UNCONFIRMED: _unconf[sev] += 1
+    else: _rated[sev] += 1
     (subs_can if is_subs else findings)[sev].append(item)
 fcounts = {s: len(findings[s]) for s in SEV_ORDER}
 ftotal = sum(fcounts.values())
@@ -343,7 +351,7 @@ def posture(counts):
         return ("Incomplete coverage", "#6b7280", "No findings were observed in the completed checks.")
     return ("No findings observed", "#6b7280", "This result applies to the checks and targets covered by the run.")
 _all_counts = {s: fcounts[s] + len(subs_can[s]) for s in SEV_ORDER}
-POSTURE, POSTURE_COLOR, POSTURE_LINE = posture(_all_counts)
+# (the rating itself is computed after the TLS/header checks are loaded below)
 # Top risks: worst severity first, then CVSS, then more instances — in plain English.
 def _plain(it, sev, instn):
     bits = []
@@ -424,6 +432,23 @@ if cj and os.path.isfile(cj):
         g["affected"].append((o.get("target", ""), o.get("detail", "")))
 ctotal = sum(len(g["affected"]) for s in SEV_ORDER for g in checks[s])
 cgroups_n = sum(len(checks[s]) for s in SEV_ORDER)
+
+# ---- overall rating (v4.17.1) ---------------------------------------------
+# Rated = findings whose verdict does not mark them unconfirmed, PLUS the TLS
+# and header check issues (an SSLv3 or expired-certificate issue is a real,
+# directly observed problem and used to be left out of the rating entirely).
+check_counts = {s: sum(len(g["affected"]) for g in checks[s]) for s in SEV_ORDER}
+_rating_counts = {s: _rated[s] + check_counts[s] for s in SEV_ORDER}
+POSTURE, POSTURE_COLOR, POSTURE_LINE = posture(_rating_counts)
+_n_rated, _n_unconf, _n_chk = sum(_rated.values()), sum(_unconf.values()), sum(check_counts.values())
+_rn = []
+if _n_rated: _rn.append("%d finding(s)" % _n_rated)
+if _n_chk: _rn.append("%d TLS/header issue(s)" % _n_chk)
+RATING_NOTE = ("The rating is set by %s." % " and ".join(_rn)) if _rn else ""
+if _n_unconf:
+    _uw = ", ".join("%s %d" % (s_, _unconf[s_]) for s_ in SEV_ORDER if _unconf[s_])
+    RATING_NOTE += (" " if RATING_NOTE else "") + ("%d unconfirmed finding(s) (%s) are listed below but do not set the rating: "
+                    "not reproduced on re-check, matched on a version number only, or pending verification." % (_n_unconf, _uw))
 
 # v4.5: run diff (diff.json written just before this report).
 diff = None
@@ -647,6 +672,9 @@ w("## Executive summary")
 w("")
 w("**Overall posture: %s.** %s" % (POSTURE, POSTURE_LINE))
 w("")
+if RATING_NOTE:
+    w("_%s_" % md_escape(RATING_NOTE))
+    w("")
 _rollup = ", ".join("**%s** %d" % (s, _all_counts[s]) for s in SEV_ORDER if _all_counts[s]) or "no findings"
 w("Findings by severity: %s." % _rollup)
 if source_counts:
@@ -1176,6 +1204,8 @@ a("<div class='banner'>For <b>authorized security testing only</b> — <b>%s</b>
 a("<div class='exec'>")
 a("<h2>Executive summary</h2>")
 a("<p>Overall posture: <span class='posture' style='background:%s'>%s</span> &nbsp;%s</p>" % (POSTURE_COLOR, h(POSTURE), h(POSTURE_LINE)))
+if RATING_NOTE:
+    a("<p class='muted'>%s</p>" % h(RATING_NOTE))
 a("<p>")
 _rollup = " ".join("<span class='pill' style='background:%s'>%s %d</span>" % (SEV_COLOR[s], h(s), _all_counts[s]) for s in SEV_ORDER if _all_counts[s])
 a("Findings by severity: %s" % (_rollup or "<span class='muted'>no findings</span>"))

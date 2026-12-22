@@ -40,6 +40,11 @@ client report in `<outdir>/<client>_<ts>/<client>_summary_<ts>/`:
   no CDN/JS; the R3conForg3 logo is embedded as a data URI). It opens with a branded
   cover and an **executive summary** (posture rating, severity rollup, the
   New / still observed / no longer observed counts, and the top 5 risks in plain English).
+  The posture rating (v4.17.1) is set by findings whose verdict is not "unconfirmed"
+  plus the TLS and header check issues. Findings marked *not reproduced*, *needs manual
+  check* (version-only), *verify* or *unverified (content)* still appear in every list
+  and count, but a line under the rating says how many there are and that they do not
+  set it, so one flaky critical cannot make the whole report read "Critical".
   The **Host and service discovery** section shows the live-host count from saved
   host discovery, the number of hosts with open services, and endpoint counts
   by service family and observed service. It counts distinct open endpoints,

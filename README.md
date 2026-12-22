@@ -47,6 +47,19 @@ non-root nmap falls back to a TCP connect scan (`-sT`) and disables OS detection
 re-run `--install-deps --setcap-nmap` afterwards. `setcap` is Linux-only; on
 macOS run the scan with `sudo`. See [Privileges](docs/reference.md) for details.
 
+The easy way: copy `engagement.conf.example` to `acme.conf`, fill in the
+client, profile and targets, and run it. Pick how much to run with `--mode`
+(`quick`, `standard` by default, `thorough`, `stealth`) and check the plan
+before scanning. Every run saves its settings to `<client>_summary_<ts>/run.conf`
+for an easy `--resume`. [Config files and modes](docs/usage.md#config-files-and-modes)
+
+```bash
+cp engagement.conf.example acme.conf          # then edit it
+bash r3conforg3.sh acme.conf --show-plan      # what would run (no scanning)
+bash r3conforg3_tui.sh acme.conf              # run it with the dashboard
+bash r3conforg3.sh acme.conf --mode thorough  # same engagement, more coverage
+```
+
 To preview an external run through `eth1` on Linux, use your authorized public
 target list:
 

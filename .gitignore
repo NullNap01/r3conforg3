@@ -1,3 +1,7 @@
 key.config
 /recon_out/
 /recon_out.zip
+# engagement configs hold client targets; the template stays tracked
+*.conf
+.DS_Store
+__pycache__/

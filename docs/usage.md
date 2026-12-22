@@ -246,6 +246,112 @@ Override flags: `--timing`, `--max-retries`, `--host-timeout`, `--min-rate` /
 `--default-login` / `--no-default-login`, `--rl` / `--conc` / `--bulk`,
 `--httpx-rl`, `--allow-public` / `--allow-private`.
 
+## Config files and modes
+
+Since v4.17 you don't have to remember the flags. Put an engagement's settings
+in a config file once, pick a **mode** for how much to run, and check the plan
+before you scan.
+
+### Config file
+
+```ini
+# acme.conf — one setting per line: key = value
+# key = a long flag name without the dashes
+client       = acme
+profile      = external
+targets      = public_ips.txt          # relative to this file's folder
+domains      = acme.com, acme.net
+exclude      = donottouch.txt
+interface    = eth0
+mode         = standard
+nvd-cves     = on
+# target     = 203.0.113.0/28          # bare targets (repeatable, comma list ok)
+```
+
+```bash
+bash r3conforg3.sh acme.conf                       # run it
+bash r3conforg3.sh acme.conf --mode quick          # any flag on the command line wins
+bash r3conforg3.sh --config acme.conf --show-plan  # show what would run, scan nothing
+bash r3conforg3_tui.sh acme.conf                   # same, with the live dashboard
+```
+
+Rules:
+
+- The file is **read as data, never executed** (`$(…)` or backticks are just text).
+- A typo stops the run with the file name and line number (`unknown setting
+  'profil'`), instead of being silently ignored.
+- On/off settings take `on`/`off` (also `yes`/`no`, `true`/`false`, `1`/`0`):
+  `tcp-all = on`, `default-login = off`, `pn = on`.
+- Relative file paths (`targets`, `exclude`, `input`, `domains-file`,
+  `content-wordlist`, `snmp-community-file`, `report-config`) are taken from
+  the config file's folder. `output` is taken from where you run the command.
+- Run control is **command line only**: `resume`, `force`, `dry-run`,
+  `install-deps`/`setup`, `setcap-nmap`, `no-pin` are refused in a config.
+- **No secrets.** API keys (NVD, WPScan) stay in the private `key.config`.
+- A full template with every common setting: `engagement.conf.example`.
+
+### Modes (`--mode`)
+
+The profile says **where** you are scanning (internal LAN or internet-facing:
+rates, scope guard, -Pn). The mode says **how much** to run. Default is
+`standard`, which is exactly a run without `--mode`.
+
+| Stage | quick | standard | thorough | stealth |
+|---|---|---|---|---|
+| subdomain discovery (external + `--domains`) | ✅ | ✅ | ✅ | ✅ |
+| host discovery (internal) | ✅ | ✅ | ✅ | ✅ |
+| naabu TCP port scan | top 1000 | top 1000 | **all 65535** | top 1000, **200 pps** |
+| nmap -sV service scan | ✅ | ✅ | ✅ + `-sC` | ✅, `-T2` |
+| UDP + SNMP/IPMI/NTP/TFTP | ❌ | top 50 | **top 100** | ❌ |
+| SMB/LDAP net-checks (internal) | ✅ | ✅ | ✅ | ❌ |
+| unauthenticated service checks | ✅ | ✅ | ✅ | ❌ |
+| httpx | ✅ | ✅ | ✅ | ✅, 20 req/s |
+| gowitness | ✅ | ✅ | ✅ | ✅ |
+| JS secret sweep (katana + trufflehog) | ❌ | ✅ | ✅, depth 3 | ❌ |
+| default-login | ❌ | ✅ | ✅ | ❌ |
+| nuclei | medium+ | low+, web | low+, **web + non-web** | low+, **10 req/s** |
+| CMS deep scan | ❌ | ✅ | ✅ | ❌ |
+| content discovery (feroxbuster) | ❌ | ❌ | **asks first** | ❌ |
+| TLS checks | ✅ | ✅ | ✅ + cipher list | ✅, c=5, 200 ms delay |
+| DNS/email, takeover, buckets (external + `--domains`) | ✅ | ✅ | ✅ | ❌ |
+| NVD CVE lookups | ❌ | ❌ | ✅ | ❌ |
+| crawl-to-nuclei DAST | ❌ | ❌ | ❌ | ❌ |
+
+- A mode is only a bundle of ordinary flags. **Precedence:** command-line flags
+  > config file > mode > profile defaults. Example:
+  `--mode thorough --udp-scan off` is thorough without UDP.
+- No mode raises a profile's rate limits (thorough on external still uses the
+  external rates); stealth only lowers them.
+- No mode turns on **crawl-to-nuclei (DAST)**; it is always your own
+  `--crawl-to-nuclei on`.
+- `thorough` asks before **content discovery**. Without a terminal to ask, it
+  is not run (the log says so). `--content-scan on|off` (or the config key)
+  answers in advance.
+- Off switches for bundles: `--no-tcp-all`, `--no-scripts`, `--no-tls-ciphers`,
+  `--no-nvd-cves`, `--udp-scan on|off`, `--net-checks on|off`.
+
+### See the plan first (`--show-plan`)
+
+```bash
+bash r3conforg3.sh acme.conf --mode stealth --show-plan
+```
+
+prints the profile, mode, config, scope and every stage as ON/off with its
+rate, then exits. Nothing is scanned.
+
+### Saved settings: `run.conf`
+
+Every run writes its settings to `<client>_summary_<ts>/run.conf`
+(absolute paths, no secrets). Use it to resume or repeat the scan without
+retyping anything:
+
+```bash
+bash r3conforg3.sh recon_out/acme_20261211_090000/acme_summary_20261211_090000/run.conf --resume
+bash r3conforg3.sh recon_out/acme_20261211_090000/acme_summary_20261211_090000/run.conf --resume --force nuclei
+```
+
+A resumed run keeps the original `run.conf`.
+
 ## Usage
 
 Pass `--interface <name>` to select an interface for either profile. If the
@@ -532,6 +638,10 @@ bash r3conforg3.sh -c acme --interface en0 -i scan.xml --resume --force
 bash r3conforg3.sh -c acme --interface en0 -i scan.xml --resume --force nuclei
 bash r3conforg3.sh -c acme --interface en0 -i scan.xml --resume --force summary
 ```
+
+Easier: every run saves its settings to `<client>_summary_<ts>/run.conf`, so
+`bash r3conforg3.sh <…>/run.conf --resume` resumes with the original mode,
+profile and targets (see [Config files and modes](#config-files-and-modes)).
 
 `--resume` finds the most recent run for that client in the same output base.
 New runs keep every stage inside `<outdir>/<client>_<ts>/`. Older flat-layout

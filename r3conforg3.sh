@@ -59,7 +59,7 @@
 
 set -uo pipefail
 
-VERSION="4.20.0"
+VERSION="4.21.0"
 
 # Startup trace (set by r3conforg3_tui.sh, or by hand: R3CONFORG3_TRACE=/tmp/t.log).
 # Traces only the setup phase, up to the "Client:" line, so a slow or stuck
@@ -274,9 +274,28 @@ DONE_DIR=""; LEGACY_RESUME=0
 mark_done()  { [ -n "$DONE_DIR" ] || return 0; mkdir -p "$DONE_DIR" 2>/dev/null && date '+%Y-%m-%d %H:%M:%S' > "$DONE_DIR/$1"; return 0; }
 is_done()    { [ -n "$DONE_DIR" ] && [ -f "$DONE_DIR/$1" ]; }
 clear_done() { [ -n "$DONE_DIR" ] || return 0; rm -f "$DONE_DIR/$1" "$DONE_DIR/$1".* 2>/dev/null; return 0; }
+# v4.21: why a stage did not run fully, for the report's coverage labels. One
+# line per event in <summary>/stage_notes.tsv: stage<TAB>state<TAB>reason<TAB>
+# invocation. States: missing-tool, no-input, partial, failed, n/a. A stage
+# that starts its work again drops its older notes (stage_should_run below), so
+# a later successful run never keeps an old "tool missing" label.
+INVOCATION_ID="$(date +%s).$$"
+stage_note() {   # $1 = stage (marker name), $2 = state, $3 = reason
+  [ -n "${SUMMARY_DIR:-}" ] || return 0
+  mkdir -p "$SUMMARY_DIR" 2>/dev/null || return 0
+  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$(printf '%s' "$3" | tr '\t\n' '  ')" "$INVOCATION_ID" \
+    >> "$SUMMARY_DIR/stage_notes.tsv" 2>/dev/null
+  return 0
+}
+stage_notes_reset() {   # $1 = stage
+  [ -n "${SUMMARY_DIR:-}" ] && [ -f "$SUMMARY_DIR/stage_notes.tsv" ] || return 0
+  awk -F'\t' -v k="$1" '$1 != k' "$SUMMARY_DIR/stage_notes.tsv" > "$SUMMARY_DIR/stage_notes.tsv.tmp" 2>/dev/null \
+    && mv -f "$SUMMARY_DIR/stage_notes.tsv.tmp" "$SUMMARY_DIR/stage_notes.tsv"
+  return 0
+}
 # Run this stage? Skip (return 1) only when not forced AND it finished before.
 stage_should_run() {   # $1 = stage name, $2 = its main output file
-  if stage_forced "$1"; then dbg "resume: $1 forced -> run"; clear_done "$1"; return 0; fi
+  if stage_forced "$1"; then dbg "resume: $1 forced -> run"; clear_done "$1"; stage_notes_reset "$1"; return 0; fi
   if is_done "$1" || { [ "$LEGACY_RESUME" -eq 1 ] && [ -s "$2" ]; }; then
     info "$1: existing output found, skipping (use --force $1 to redo)"
     dbg "resume: $1 already done -> skip (output $2)"
@@ -284,6 +303,7 @@ stage_should_run() {   # $1 = stage name, $2 = its main output file
   fi
   [ -s "$2" ] && warn "$1: output from an interrupted run found (not finished), running this step again."
   [ "$1" = summary ] || clear_done summary    # new results -> rebuild the report
+  stage_notes_reset "$1"
   return 0
 }
 # nmap writes "# Nmap done at …" as the last line of a COMPLETE .gnmap.
@@ -577,7 +597,7 @@ run_owner_check_stage() {
   fi
   local helper="$SCRIPT_DIR/ownership.py" toks="$SUMMARY_DIR/ownership_targets.tsv" res
   if [ ! -r "$helper" ]; then
-    warn "Ownership check: $helper not found — skipped (copy ownership.py next to r3conforg3.sh)."
+    stage_note owner-check missing-tool "ownership.py not found beside the engine"; warn "Ownership check: $helper not found — skipped (copy ownership.py next to r3conforg3.sh)."
     alert missing "Ownership check skipped: ownership.py not found."; return 0
   fi
   {
@@ -1835,7 +1855,7 @@ run_nmap_stage() {
   # nmap privilege/scan type and the stage on/off map for the report's coverage
   # panel, so a later report-only rebuild reflects THIS scan, not its own run.
   persist_coverage "nmap_priv=$NMAP_PRIV" "nmap_priv_src=$NMAP_PRIV_SRC" \
-    "nmap_scantype=$NMAP_SCANTYPE" "feat=$(feat_string)"
+    "nmap_scantype=$NMAP_SCANTYPE" "feat=$(feat_string)" "stage_origin=$STAGE_ORIGIN" "mode=$MODE"
 
   # Scope guard — profile-aware. Hostnames are NOT resolved (no DNS lookups),
   # so only literal IPv4 (optionally /mask) is ever flagged.
@@ -2382,7 +2402,7 @@ run_subs_stage() {
   fi
 
   if [ -z "$SUBFINDER_BIN" ] && [ -z "$ASSETFINDER_BIN" ]; then
-    warn "subs: neither subfinder nor assetfinder found — skipping passive subdomain discovery."
+    stage_note subs missing-tool "subfinder and assetfinder not installed"; warn "subs: neither subfinder nor assetfinder found — skipping passive subdomain discovery."
     warn "subs: install them with: $0 --install-deps"
     : > "$SUBS_ALL"; : > "$SUBS_INSCOPE_HOSTS"; : > "$SUBS_INSCOPE"
     : > "$SUBS_SCOPE_MATCHES"; : > "$SUBS_OUTSCOPE"; : > "$SUBS_UNRESOLVED"
@@ -2573,7 +2593,7 @@ run_subs_web_stage() {
   hdr "Stage SW — in-scope subdomain web scan"
   local nhost; nhost=$(count "$SUBS_INSCOPE_HOSTS")
   if [ "$nhost" -eq 0 ]; then
-    warn "subs-web: no in-scope subdomains to scan — skipping."
+    stage_note subs-web no-input "no in-scope subdomains found"; warn "subs-web: no in-scope subdomains to scan — skipping."
     return 0
   fi
   # Resume gate: a finished subdomain web scan is skipped on --resume (it used to
@@ -2612,7 +2632,7 @@ run_subs_web_stage() {
   if [ "$SKIP_HTTPX" -eq 1 ]; then
     warn "subs-web: httpx skipped (--skip-httpx)."
   elif [ -z "$HTTPX_BIN" ] || ! httpx_is_pd "$HTTPX_BIN"; then
-    warn "subs-web: ProjectDiscovery httpx unavailable — skipping subdomain httpx."
+    stage_note subs-web missing-tool "httpx not installed"; warn "subs-web: ProjectDiscovery httpx unavailable — skipping subdomain httpx."
   else
     info "subs-httpx: probing $nhost in-scope subdomain(s)…"
     : > "$HTTPX_DIR/httpx_subs.err"
@@ -2631,7 +2651,7 @@ run_subs_web_stage() {
     local nlive; nlive=$(count "$HTTPX_SUBS_URLS")
     ok "subs-httpx: $nlive live web service(s) -> $HTTPX_SUBS_OUT"
     if [ "$nlive" -eq 0 ]; then
-      info "subs-web: no live URLs from httpx — skipping screenshots and Nuclei."
+      stage_note subs-web no-input "no live web services on the in-scope subdomains"; info "subs-web: no live URLs from httpx — skipping screenshots and Nuclei."
       [ "$subs_ok" -eq 1 ] && mark_done subs-web; return 0
     fi
     subs_nuclei_input="$HTTPX_SUBS_URLS"
@@ -2641,9 +2661,9 @@ run_subs_web_stage() {
   if [ "$SKIP_GOWITNESS" -eq 1 ]; then
     warn "subs-web: gowitness skipped (--skip-gowitness)."
   elif [ -z "$GOWITNESS_BIN" ]; then
-    warn "subs-web: gowitness unavailable — skipping subdomain screenshots."
+    stage_note subs-web partial "subdomain screenshots skipped: gowitness not installed"; warn "subs-web: gowitness unavailable — skipping subdomain screenshots."
   elif [ -z "$CHROME_BIN" ]; then
-    warn "subs-web: no Chrome/Chromium for gowitness — skipping subdomain screenshots."
+    stage_note subs-web partial "subdomain screenshots skipped: no Chrome/Chromium"; warn "subs-web: no Chrome/Chromium for gowitness — skipping subdomain screenshots."
   else
     local gw_subs_dir="$GW_DIR/subs" gw_in="$HTTPX_SUBS_URLS"
     [ -s "$gw_in" ] || gw_in="$SUBS_INSCOPE_HOSTS"
@@ -2673,7 +2693,7 @@ run_subs_web_stage() {
   if [ "$SKIP_NUCLEI" -eq 1 ]; then
     warn "subs-web: nuclei skipped (--skip-nuclei)."
   elif [ -z "$NUCLEI_BIN" ]; then
-    warn "subs-web: nuclei unavailable — skipping subdomain nuclei."
+    stage_note subs-web partial "subdomain nuclei skipped: nuclei not installed"; warn "subs-web: nuclei unavailable — skipping subdomain nuclei."
   else
     local nin; nin=$(count "$subs_nuclei_input")
     if [ "$nin" -eq 0 ]; then
@@ -3792,6 +3812,9 @@ unset _all _i _t
 # SAVE_ARGS records every user setting the parser accepts (not the mode bundle),
 # one entry per flag ("--flag" or "--flag<US>value"), for <summary>/run.conf.
 SAVE_ARGS=(); TOK_POS=0; US=$'\x1f'
+# v4.21: which setting turned each stage on/off ("stage=source: flag;" …), for
+# the report's coverage reasons. Source: "mode <name>", "config file", "command line".
+STAGE_ORIGIN=""
 
 # ----------------------------------------------------------------------------
 # Parse args
@@ -3978,6 +4001,21 @@ while [ $# -gt 0 ]; do
       -*) if [ "$_consumed" -eq 2 ]; then SAVE_ARGS+=("$argument$US$argument_value"); else SAVE_ARGS+=("$argument"); fi ;;
     esac
   fi
+  case "$argument" in
+    --skip-httpx) _sk="httpx" ;; --skip-gowitness) _sk="gowitness" ;; --skip-nuclei) _sk="nuclei" ;; --skip-tls) _sk="tls" ;;
+    --default-login|--no-default-login|--dl-scan) _sk="default-login" ;; --js-scan) _sk="js-sweep" ;;
+    --crawl-to-nuclei) _sk="crawl-nuclei" ;; --udp-scan) _sk="udp-scan" ;; --net-checks) _sk="net-checks" ;;
+    --svc-checks) _sk="svc-checks" ;; --dns-checks) _sk="dns-checks" ;; --bucket-checks) _sk="bucket-checks" ;;
+    --content-scan) _sk="content-scan" ;; --cms-scan) _sk="cms-scan" ;; --owner-check) _sk="owner-check" ;;
+    *) _sk="" ;;
+  esac
+  if [ -n "$_sk" ]; then
+    if [ "$TOK_POS" -lt "$MODE_N" ]; then _so="mode $MODE"
+    elif [ "$TOK_POS" -lt $((MODE_N + ${#CFG_ARGS[@]})) ]; then _so="config file"
+    else _so="command line"; fi
+    _sf="$argument"; [ "$_consumed" -eq 2 ] && _sf="$argument $argument_value"
+    STAGE_ORIGIN="$STAGE_ORIGIN$_sk=$_so: $_sf;"
+  fi
   TOK_POS=$((TOK_POS + _consumed))
 done
 
@@ -4131,11 +4169,14 @@ if [ "$MODE" = thorough ] && [ "$CONTENT_SCAN_SET" -eq 0 ] && [ "$DRY_RUN" -eq 0
     printf '%s[?]%s thorough mode includes content discovery (feroxbuster): a directory brute-force,\n    thousands of requests per web host, clearly visible in the client'"'"'s logs.\n    Run it in this scan? [y/N] ' "$C_BLD" "$C_RST" >&2
     _ans=""; read -r _ans || _ans=""
     case "$_ans" in
-      y|Y|yes|YES|Yes) CONTENT_SCAN=1; info "Content discovery: ON (confirmed)." ;;
-      *)               CONTENT_SCAN=0; info "Content discovery: off (not confirmed)." ;;
+      y|Y|yes|YES|Yes) CONTENT_SCAN=1; info "Content discovery: ON (confirmed)."
+                       STAGE_ORIGIN="${STAGE_ORIGIN}content-scan=thorough mode: confirmed at the prompt;" ;;
+      *)               CONTENT_SCAN=0; info "Content discovery: off (not confirmed)."
+                       STAGE_ORIGIN="${STAGE_ORIGIN}content-scan=thorough mode: not confirmed at the prompt;" ;;
     esac
   else
     CONTENT_SCAN=0
+    STAGE_ORIGIN="${STAGE_ORIGIN}content-scan=thorough mode: no terminal to ask (add --content-scan on);"
     warn "thorough mode: content discovery NOT started — no terminal to confirm it (e.g. under the TUI). Add --content-scan on (or 'content-scan = on' in the config) to include it."
   fi
   SAVE_ARGS+=("--content-scan$US$([ "$CONTENT_SCAN" -eq 1 ] && echo on || echo off)")
@@ -4468,7 +4509,7 @@ nmap_has_caps() {
 # scan time) and for the REPORT_FEAT env passed to the report writer.
 feat_string() {
   printf '%s' \
-"gowitness=$([ "$SKIP_GOWITNESS" -eq 1 ] && echo off || echo on);nuclei=$([ "$SKIP_NUCLEI" -eq 1 ] && echo off || echo on);default-login=$([ "$DEFAULT_LOGIN" -eq 1 ] && echo on || echo off);js-sweep=$([ "$JS_SCAN" -eq 1 ] && echo on || echo off);crawl-nuclei=$([ "$CRAWL_TO_NUCLEI" -eq 1 ] && echo on || echo off);udp-scan=$([ "$UDP_SCAN" -eq 1 ] && echo on || echo off);net-checks=$([ "$NET_CHECKS" -eq 1 ] && echo on || echo off);svc-checks=$([ "$SVC_CHECKS" -eq 1 ] && echo on || echo off);dns-checks=$([ "$DNS_CHECKS" -eq 1 ] && [ "$PROFILE" = external ] && [ "${#DOMAINS[@]}" -gt 0 ] && echo on || echo off);bucket-checks=$([ "$BUCKET_CHECKS" -eq 1 ] && [ "$PROFILE" = external ] && [ "${#DOMAINS[@]}" -gt 0 ] && echo on || echo off);tls=$([ "$SKIP_TLS" -eq 1 ] && echo off || echo on);subdomains=$([ "$SUBS_ENABLED" = "1" ] && echo on || echo off);content-scan=$([ "$CONTENT_SCAN" -eq 1 ] && echo on || echo off);cms-scan=$([ "$CMS_SCAN" -eq 1 ] && echo on || echo off);owner-check=$OWNER_CHECK"
+"httpx=$([ "$SKIP_HTTPX" -eq 1 ] && echo off || echo on);gowitness=$([ "$SKIP_GOWITNESS" -eq 1 ] && echo off || echo on);nuclei=$([ "$SKIP_NUCLEI" -eq 1 ] && echo off || echo on);default-login=$([ "$DEFAULT_LOGIN" -eq 1 ] && echo on || echo off);js-sweep=$([ "$JS_SCAN" -eq 1 ] && echo on || echo off);crawl-nuclei=$([ "$CRAWL_TO_NUCLEI" -eq 1 ] && echo on || echo off);udp-scan=$([ "$UDP_SCAN" -eq 1 ] && echo on || echo off);net-checks=$([ "$NET_CHECKS" -eq 1 ] && echo on || echo off);svc-checks=$([ "$SVC_CHECKS" -eq 1 ] && echo on || echo off);dns-checks=$([ "$DNS_CHECKS" -eq 1 ] && [ "$PROFILE" = external ] && [ "${#DOMAINS[@]}" -gt 0 ] && echo on || echo off);bucket-checks=$([ "$BUCKET_CHECKS" -eq 1 ] && [ "$PROFILE" = external ] && [ "${#DOMAINS[@]}" -gt 0 ] && echo on || echo off);tls=$([ "$SKIP_TLS" -eq 1 ] && echo off || echo on);subdomains=$([ "$SUBS_ENABLED" = "1" ] && echo on || echo off);content-scan=$([ "$CONTENT_SCAN" -eq 1 ] && echo on || echo off);cms-scan=$([ "$CMS_SCAN" -eq 1 ] && echo on || echo off);owner-check=$OWNER_CHECK"
 }
 
 # Persist scan-time coverage facts to summary/coverage.json so a later
@@ -4950,7 +4991,7 @@ elif [ "$PROBEN" -eq 0 ]; then
   info "No eligible web probe targets."
 elif [ -z "$HTTPX_BIN" ]; then
   hdr "Stage 2 — httpx (UNAVAILABLE)"
-  warn "httpx not found — looked on PATH and in the Go bin dirs:"
+  stage_note httpx missing-tool "ProjectDiscovery httpx not installed"; warn "httpx not found — looked on PATH and in the Go bin dirs:"
   alert missing "httpx not found — web probing skipped."
   warn "  $(go_bin_candidates | tr '\n' ' ')"
   warn "Install it by re-running with: $0 --install-deps"
@@ -5023,7 +5064,7 @@ else
   fi
   LIVEN=$(count "$HTTPX_URLS")
   if [ "$LIVEN" -eq 0 ] && [ -s "$HTTPX_DIR/httpx.err" ]; then
-    warn "httpx returned no live services and logged errors — check $HTTPX_DIR/httpx.err."
+    stage_note httpx failed "httpx returned no live services and logged errors (see httpx.err)"; warn "httpx returned no live services and logged errors — check $HTTPX_DIR/httpx.err."
   fi
   ok "httpx found $LIVEN live web service(s) -> $HTTPX_OUT (URLs: $HTTPX_URLS)"
 
@@ -5047,7 +5088,7 @@ elif { [ "$HTTPX_PROBED" -eq 1 ] && [ ! -s "$HTTPX_URLS" ]; } || [ "$PROBEN" -eq
   info "No eligible web targets for screenshots."
 elif [ -z "$GOWITNESS_BIN" ]; then
   hdr "Stage 3 — gowitness (UNAVAILABLE)"
-  warn "gowitness not found — looked on PATH and in the Go bin dirs:"
+  stage_note gowitness missing-tool "gowitness not installed"; warn "gowitness not found — looked on PATH and in the Go bin dirs:"
   alert missing "gowitness not found — screenshots skipped."
   warn "  $(go_bin_candidates | tr '\n' ' ')"
   warn "Install it by re-running with: $0 --install-deps"
@@ -5055,7 +5096,7 @@ elif [ -z "$GOWITNESS_BIN" ]; then
   warn "Or pin it:  GOWITNESS_BIN=/root/go/bin/gowitness $0 ..."
 elif [ -z "$CHROME_BIN" ]; then
   hdr "Stage 3 — gowitness (SKIPPED)"
-  warn "gowitness: no Chrome/Chromium found, so no screenshots this run (the other stages are not affected)."
+  stage_note gowitness missing-tool "no Chrome/Chromium for gowitness"; warn "gowitness: no Chrome/Chromium found, so no screenshots this run (the other stages are not affected)."
   alert missing "No Chrome/Chromium — gowitness screenshots skipped."
   warn "  Install it with: $0 --install-deps   (or: apt install chromium)"
   warn "  Or point at one: CHROME_PATH=/path/to/chrome $0 ..."
@@ -5403,7 +5444,7 @@ _write_js_helper() {
       && return 0
     warn "JS sweep: could not copy js_secrets.py into $JS_DIR."
   else
-    warn "JS sweep: js_secrets.py not found beside the engine ($SCRIPT_DIR) — the JS/secret sweep will be skipped."
+    stage_note js-secrets missing-tool "js_secrets.py not found beside the engine"; warn "JS sweep: js_secrets.py not found beside the engine ($SCRIPT_DIR) — the JS/secret sweep will be skipped."
   fi
   return 1
 }
@@ -5414,9 +5455,9 @@ run_js_secrets_stage() {
     info "JS sweep: off (--no-js-scan / --js-scan off; on by default on both profiles)."; return 0
   fi
   if [ -z "${KATANA_BIN:-}" ]; then
-    warn "JS sweep: katana not found — skipped. Install with: $0 --install-deps"; alert missing "JS sweep: katana not found — skipped. Install with: $0 --install-deps"; return 0
+    stage_note js-secrets missing-tool "katana not installed"; warn "JS sweep: katana not found — skipped. Install with: $0 --install-deps"; alert missing "JS sweep: katana not found — skipped. Install with: $0 --install-deps"; return 0
   fi
-  if ! have python3; then warn "JS sweep: python3 required — skipped."; return 0; fi
+  if ! have python3; then stage_note js-secrets missing-tool "python3 not available"; warn "JS sweep: python3 required — skipped."; return 0; fi
   mkdir -p "$JS_DIR" "$JS_CRAWL_DIR" "$JS_FILES_DIR" "$JS_BODIES_DIR" || { warn "JS sweep: cannot create $JS_DIR."; return 0; }
 
   if ! stage_should_run js-secrets "$JS_SECRETS_TXT"; then
@@ -5424,10 +5465,10 @@ run_js_secrets_stage() {
     return 0
   fi
   if [ "$PROBEN" -eq 0 ] || [ ! -s "$HTTPX_URLS" ]; then
-    info "JS sweep: no live web URLs from httpx — nothing to crawl."
+    stage_note js-secrets no-input "no live web services to crawl"; info "JS sweep: no live web URLs from httpx — nothing to crawl."
     : > "$JS_SECRETS_JSON"; : > "$JS_SECRETS_TXT"; : > "$JS_ENDPOINTS"; mark_done js-secrets; return 0
   fi
-  [ -z "${TRUFFLEHOG_BIN:-}" ] && { warn "JS sweep: trufflehog not found — crawling for endpoints only, no secret scan (install: $0 --install-deps)."; alert missing "trufflehog not found — JS sweep ran without the secret scan."; }
+  [ -z "${TRUFFLEHOG_BIN:-}" ] && { stage_note js-secrets partial "trufflehog not installed: endpoints collected, no secret scan"; warn "JS sweep: trufflehog not found — crawling for endpoints only, no secret scan (install: $0 --install-deps)."; alert missing "trufflehog not found — JS sweep ran without the secret scan."; }
 
   _write_js_helper
   local reps="$JS_DIR/reps.txt"
@@ -5441,7 +5482,7 @@ run_js_secrets_stage() {
   local nrep; nrep="$(count "$reps")"
   if [ "$JS_MAX_SITES" -gt 0 ] && [ "$nrep" -gt "$JS_MAX_SITES" ]; then
     head -n "$JS_MAX_SITES" "$reps" > "$reps.cap" && mv -f "$reps.cap" "$reps"; nrep="$JS_MAX_SITES"
-    warn "JS sweep: capping to the first $JS_MAX_SITES representative site(s) (--js-max-sites)."; dbg "js: capped reps to $JS_MAX_SITES"; alert budget "JS sweep capped to the first $JS_MAX_SITES site(s) (--js-max-sites)."
+    stage_note js-secrets partial "capped to the first $JS_MAX_SITES site(s) (--js-max-sites)"; warn "JS sweep: capping to the first $JS_MAX_SITES representative site(s) (--js-max-sites)."; dbg "js: capped reps to $JS_MAX_SITES"; alert budget "JS sweep capped to the first $JS_MAX_SITES site(s) (--js-max-sites)."
   fi
   info "JS sweep: $nrep representative site(s) from $(count "$HTTPX_URLS") live URL(s) (clustered by app fingerprint; auth/admin/API first)."
   [ "$JS_BUDGET_MIN" -gt 0 ] && info "  time budget: ${JS_BUDGET_MIN}m (degrades gracefully, keeps partial results); depth $JS_DEPTH, <=$JS_MAX_PAGES pages/site."
@@ -5497,7 +5538,7 @@ run_js_secrets_stage() {
   while IFS= read -r url; do
     [ -n "$url" ] || continue
     if [ "$budget_s" -gt 0 ] && [ $((SECONDS - t0)) -ge "$budget_s" ]; then
-      warn "JS sweep: time budget ${JS_BUDGET_MIN}m reached after $done_n/$nrep site(s); keeping partial results."
+      stage_note js-secrets partial "time budget ${JS_BUDGET_MIN}m reached after $done_n of $nrep site(s)"; warn "JS sweep: time budget ${JS_BUDGET_MIN}m reached after $done_n/$nrep site(s); keeping partial results."
       alert budget "JS sweep time budget ${JS_BUDGET_MIN}m reached after $done_n/$nrep site(s); partial results kept."
       dbg "js: budget cutoff at $done_n/$nrep sites"; break
     fi
@@ -5646,10 +5687,10 @@ run_crawl_nuclei_stage() {
     info "crawl-to-nuclei: off (--crawl-to-nuclei on to enable; off by default)."; return 0
   fi
   if [ "$SKIP_NUCLEI" -eq 1 ] || [ -z "${NUCLEI_BIN:-}" ]; then
-    warn "crawl-to-nuclei: nuclei unavailable/skipped — not run."; return 0
+    stage_note crawl-nuclei missing-tool "nuclei not available"; warn "crawl-to-nuclei: nuclei unavailable/skipped — not run."; return 0
   fi
   if [ "$HTTPX_PROBED" -eq 1 ] && [ ! -s "$HTTPX_URLS" ]; then
-    info "crawl-to-nuclei: no live web URLs from httpx — skipping."
+    stage_note crawl-nuclei no-input "no live web services"; info "crawl-to-nuclei: no live web URLs from httpx — skipping."
     return 0
   fi
   mkdir -p "$NUC_DIR" || { warn "crawl-to-nuclei: cannot create $NUC_DIR."; return 0; }
@@ -5708,7 +5749,7 @@ run_crawl_nuclei_stage() {
     dbg "crawl-nuclei: capped $total -> $CRAWL_NUC_MAX endpoints"; total="$CRAWL_NUC_MAX"
   fi
   if [ "$total" -eq 0 ]; then
-    info "crawl-to-nuclei: no eligible endpoints remain — skipping."
+    stage_note crawl-nuclei no-input "the crawl found no eligible endpoints"; info "crawl-to-nuclei: no eligible endpoints remain — skipping."
     : > "$NUCLEI_CRAWL_JSON"; : > "$NUCLEI_CRAWL_TXT"; mark_done crawl-nuclei; return 0
   fi
   # Wall-clock budget for the whole stage: the tighter of --crawl-nuclei-budget
@@ -5857,7 +5898,7 @@ run_udp_stage() {
     info "UDP stage: off (--no-udp-scan)."; return 0
   fi
   if [ -z "${NMAP_BIN:-}" ]; then
-    warn "UDP stage: nmap not found — skipped. Install with: $0 --install-deps"; alert missing "UDP stage: nmap not found — skipped. Install with: $0 --install-deps"; return 0
+    stage_note udp missing-tool "nmap not installed"; warn "UDP stage: nmap not found — skipped. Install with: $0 --install-deps"; alert missing "UDP stage: nmap not found — skipped. Install with: $0 --install-deps"; return 0
   fi
   mkdir -p "$UDP_DIR" "$NUC_DIR" 2>/dev/null || { warn "UDP stage: cannot create $UDP_DIR."; return 0; }
   if ! stage_should_run udp "$NUCLEI_UDP_JSON"; then
@@ -5868,7 +5909,7 @@ run_udp_stage() {
   local hostf="$UDP_DIR/hosts.txt" nh
   nh="$(udp_live_hosts "$hostf")"
   if [ "${nh:-0}" -eq 0 ]; then
-    info "UDP stage: no live hosts to probe (nothing survived scope/--exclude)."; mark_done udp; return 0
+    stage_note udp no-input "no live hosts left after scope and --exclude"; info "UDP stage: no live hosts to probe (nothing survived scope/--exclude)."; mark_done udp; return 0
   fi
   [ "${NMAP_PRIV:-0}" -eq 1 ] || warn "UDP stage: no raw-socket privileges (not root, nmap lacks cap_net_raw) — nmap -sU results may be incomplete. Run with sudo, or grant the capability: --install-deps --setcap-nmap."
   local uspec=() _l; while IFS= read -r _l; do uspec+=( "$_l" ); done < <(udp_port_spec)
@@ -6025,7 +6066,7 @@ PYEOF
 run_netcheck_stage() {
   hdr "Stage NET — read-only SMB / LDAP posture checks (internal)"
   if [ "$NET_CHECKS" -ne 1 ]; then
-    if [ "$PROFILE" = external ]; then info "net-checks stage: internal profile only — skipped on external (SMB/LDAP are AD/LAN checks; exposed 445/389 is still flagged by svc-checks + nuclei)."
+    if [ "$PROFILE" = external ]; then stage_note net-checks n/a "internal profile only (SMB/LDAP are LAN checks)"; info "net-checks stage: internal profile only — skipped on external (SMB/LDAP are AD/LAN checks; exposed 445/389 is still flagged by svc-checks + nuclei)."
     else info "net-checks stage: off (--no-net-checks)."; fi
     return 0
   fi
@@ -6039,7 +6080,7 @@ run_netcheck_stage() {
   nsmb="$(net_hosts_for "$smbf" 'microsoft-ds|netbios-ssn|netbios-ns|smb' '445,139')"
   nldap="$(net_hosts_for "$ldapf" 'ldap|ldapssl|globalcatldap' '389,636,3268,3269')"
   if [ "${nsmb:-0}" -eq 0 ] && [ "${nldap:-0}" -eq 0 ]; then
-    info "net-checks stage: no SMB (445/139) or LDAP (389/636) hosts in scope — nothing to check."; mark_done net-checks; return 0
+    stage_note net-checks no-input "no SMB or LDAP services found"; info "net-checks stage: no SMB (445/139) or LDAP (389/636) hosts in scope — nothing to check."; mark_done net-checks; return 0
   fi
   info "net-checks stage: $nsmb SMB host(s), $nldap LDAP host(s). Read-only posture checks only (no writes, no password spraying, no brute force)."
   local hit=0 host
@@ -6102,7 +6143,7 @@ run_netcheck_stage() {
         done < "$_parsed"
       done
     else
-      info "net-checks: nxc (netexec) not found — SMB signing + null-session checks skipped. Install with: $0 --install-deps"
+      stage_note net-checks partial "SMB signing and null-session checks skipped: netexec not installed"; info "net-checks: nxc (netexec) not found — SMB signing + null-session checks skipped. Install with: $0 --install-deps"
       alert missing "nxc (netexec) not found — SMB signing + null/guest session checks skipped."
       dbg "net-check: nxc missing, skipping SMB signing/null checks"
     fi
@@ -6165,7 +6206,7 @@ PYEOF
         fi
       done < "$ldapf"
     else
-      info "net-checks: ldapsearch not found — LDAP anonymous-bind check skipped. Install with: $0 --install-deps"
+      stage_note net-checks partial "LDAP anonymous-bind check skipped: ldapsearch not installed"; info "net-checks: ldapsearch not found — LDAP anonymous-bind check skipped. Install with: $0 --install-deps"
       alert missing "ldapsearch not found — LDAP anonymous-bind check skipped."
       dbg "net-check: ldapsearch missing, skipping LDAP anon-bind check"
     fi
@@ -6310,7 +6351,7 @@ run_svc_checks_stage() {
     info "service checks: off (--svc-checks on to enable; on by default on both profiles)."; return 0
   fi
   if [ -z "${NMAP_BIN:-}" ] && [ -z "${CURL_BIN:-}" ]; then
-    warn "service checks: neither nmap nor curl available — skipped."; alert missing "service checks: neither nmap nor curl available — skipped."; return 0
+    stage_note svc-checks missing-tool "neither nmap nor curl installed"; warn "service checks: neither nmap nor curl available — skipped."; alert missing "service checks: neither nmap nor curl available — skipped."; return 0
   fi
   mkdir -p "$SVC_DIR" "$NUC_DIR" 2>/dev/null || { warn "service checks: cannot create $SVC_DIR."; return 0; }
   if ! stage_should_run svc-checks "$NUCLEI_SVC_JSON"; then
@@ -6318,7 +6359,7 @@ run_svc_checks_stage() {
   fi
   : > "$NUCLEI_SVC_JSON"
   if [ ! -s "${SERVICES_TSV:-}" ] && [ ! -s "${TARGETS_ALL:-}" ]; then
-    info "service checks: no open-port inventory — nothing to check."; mark_done svc-checks; return 0
+    stage_note svc-checks no-input "no open-port inventory"; info "service checks: no open-port inventory — nothing to check."; mark_done svc-checks; return 0
   fi
   # host:port<TAB>service inventory, exclusion-filtered. Prefer services.tsv
   # (has the service name); fall back to targets_all.txt (host:port only).
@@ -6558,7 +6599,7 @@ run_dns_checks_stage() {
     info "DNS checks: no --domains given — nothing to check (pass --domains example.com)."; return 0
   fi
   if [ -z "${DIG_BIN:-}" ]; then
-    warn "DNS checks: 'dig' not found — skipped. Install with: $0 --install-deps (dnsutils / bind-utils)."; alert missing "DNS checks: 'dig' not found — skipped. Install with: $0 --install-deps (dnsutils / bind-utils)."; return 0
+    stage_note dns-checks missing-tool "dig not installed"; warn "DNS checks: 'dig' not found — skipped. Install with: $0 --install-deps (dnsutils / bind-utils)."; alert missing "DNS checks: 'dig' not found — skipped. Install with: $0 --install-deps (dnsutils / bind-utils)."; return 0
   fi
   mkdir -p "$DNS_DIR" "$NUC_DIR" 2>/dev/null || { warn "DNS checks: cannot create $DNS_DIR."; return 0; }
   if ! stage_should_run dns-checks "$NUCLEI_DNS_JSON"; then
@@ -6580,12 +6621,12 @@ run_dns_checks_stage() {
     res="$(dns_txt "dns-spf" "$d")"; st="${res%%
 *}"; recs="$(printf '%s\n' "$res" | sed 1d)"
     if [ "$st" = NXDOMAIN ]; then
-      warn "DNS checks: $d does not exist (NXDOMAIN) — SPF/DMARC/DKIM/AXFR skipped for it."
+      stage_note dns-checks partial "$d does not exist (NXDOMAIN): mail-record checks skipped for it"; warn "DNS checks: $d does not exist (NXDOMAIN) — SPF/DMARC/DKIM/AXFR skipped for it."
       alert fallback "DNS checks: $d returned NXDOMAIN — email/DNS checks skipped for it."
       continue
     fi
     if [ "$st" != NOERROR ]; then
-      warn "DNS checks: TXT lookup for $d failed ($st) — SPF not assessed (not reported as missing)."
+      stage_note dns-checks partial "TXT lookup for $d failed ($st): SPF not assessed"; warn "DNS checks: TXT lookup for $d failed ($st) — SPF not assessed (not reported as missing)."
       alert fallback "DNS checks: TXT lookup for $d failed ($st); SPF not assessed."
     else
       sv="$(spf_verdict "$recs")"
@@ -6796,7 +6837,7 @@ run_bucket_checks_stage() {
     info "bucket checks: no --domains given — nothing to check."; return 0
   fi
   if [ -z "${CURL_BIN:-}" ]; then
-    warn "bucket checks: 'curl' not found — skipped. Install curl, then re-run."; alert missing "bucket checks: 'curl' not found — skipped. Install curl, then re-run."; return 0
+    stage_note bucket-checks missing-tool "curl not installed"; warn "bucket checks: 'curl' not found — skipped. Install curl, then re-run."; alert missing "bucket checks: 'curl' not found — skipped. Install curl, then re-run."; return 0
   fi
   mkdir -p "$BUCKET_DIR" "$NUC_DIR" 2>/dev/null || { warn "bucket checks: cannot create $BUCKET_DIR."; return 0; }
   if ! stage_should_run bucket-checks "$NUCLEI_BUCKET_JSON"; then
@@ -6920,13 +6961,14 @@ run_default_login_stage() {
   hdr "Stage DL — default-login (admin panels)"
   # Guards: must be explicitly enabled AND default-login templates allowed.
   if [ "$DL_SCAN" -ne 1 ]; then
+    stage_note default-login n/a "dedicated admin-panel stage off (--dl-scan off); default-login templates ran inside the main nuclei pass"
     info "default-login stage: off (--dl-scan off; on by default on both profiles)."; return 0
   fi
   if [ "$DEFAULT_LOGIN" -ne 1 ]; then
-    info "default-login stage: skipped because default-login templates are off (--no-default-login)."; return 0
+    stage_note default-login n/a "default-login templates are off"; info "default-login stage: skipped because default-login templates are off (--no-default-login)."; return 0
   fi
   if [ "$SKIP_NUCLEI" -eq 1 ] || [ -z "$NUCLEI_BIN" ]; then
-    warn "default-login stage: nuclei unavailable/skipped — not run."; return 0
+    stage_note default-login missing-tool "nuclei not available"; warn "default-login stage: nuclei unavailable/skipped — not run."; return 0
   fi
   mkdir -p "$NUC_DIR" || { warn "default-login stage: cannot create $NUC_DIR."; return 0; }
 
@@ -6937,7 +6979,7 @@ run_default_login_stage() {
 
   # Scope: only live in-scope URLs httpx confirmed. No httpx URLs -> nothing.
   if [ "$PROBEN" -eq 0 ] || [ ! -s "$HTTPX_URLS" ]; then
-    info "default-login stage: no live web URLs from httpx — nothing to check."
+    stage_note default-login no-input "no live web services"; info "default-login stage: no live web URLs from httpx — nothing to check."
     : > "$NUCLEI_DL_JSON"; : > "$NUCLEI_DL_TXT"; mark_done default-login; return 0
   fi
 
@@ -7042,7 +7084,7 @@ if [ "$SKIP_NUCLEI" -eq 1 ]; then
   warn "nuclei skipped (--skip-nuclei). Target lists are ready in $PARSE_DIR."
 elif [ -z "$NUCLEI_BIN" ]; then
   hdr "Stage 4 — nuclei (UNAVAILABLE)"
-  warn "nuclei not found — looked on PATH and in the Go bin dirs:"
+  stage_note nuclei missing-tool "nuclei not installed"; warn "nuclei not found — looked on PATH and in the Go bin dirs:"
   alert missing "nuclei not found — vulnerability scan skipped (default-login, crawl-to-nuclei, takeover confirm too)."
   warn "  $(go_bin_candidates | tr '\n' ' ')"
   warn "Install it by re-running with: $0 --install-deps"
@@ -7060,7 +7102,7 @@ else
   # map, so -i XML runs that skip nmap still persist it) for the coverage panel.
   persist_coverage "template_age_state=$TEMPLATE_AGE_STATE" \
     "template_age_days=$TEMPLATE_AGE_DAYS" "template_max_age=$TEMPLATE_MAX_AGE_DAYS" \
-    "feat=$(feat_string)"
+    "feat=$(feat_string)" "stage_origin=$STAGE_ORIGIN" "mode=$MODE"
   # Exclude tags: always the safety set; add default-login when it's off
   # (external profile default, or --no-default-login).
   NUC_ETAGS="fuzz,fuzzing,dos,intrusive,bruteforce,brute-force,oast"
@@ -7247,22 +7289,22 @@ run_content_scan_stage() {
     info "content scan: off (--content-scan on to enable; off by default on both profiles)."; return 0
   fi
   if [ -z "${FEROXBUSTER_BIN:-}" ]; then
-    warn "content scan: feroxbuster not found — skipped (install: $0 --install-deps, or apt install feroxbuster)."
+    stage_note content-scan missing-tool "feroxbuster not installed"; warn "content scan: feroxbuster not found — skipped (install: $0 --install-deps, or apt install feroxbuster)."
     alert missing "content scan: feroxbuster not found — skipped."; return 0
   fi
   local wl; wl="$(content_wordlist)"
   if [ -z "$wl" ]; then
-    if [ -n "$CONTENT_WORDLIST" ]; then warn "content scan: wordlist not readable: $CONTENT_WORDLIST — skipped."
+    stage_note content-scan missing-tool "no readable wordlist"; if [ -n "$CONTENT_WORDLIST" ]; then warn "content scan: wordlist not readable: $CONTENT_WORDLIST — skipped."
     else warn "content scan: no wordlist found (dirb's common.txt under /usr/share/wordlists/dirb/, /usr/share/dirb/wordlists/ or SecLists' Discovery/Web-Content/) — skipped. Install dirb or seclists, or pass --content-wordlist <file>."; fi
     alert missing "content scan: no usable wordlist — skipped."; return 0
   fi
   if [ ! -r "$SCRIPT_DIR/webdepth.py" ]; then
-    warn "content scan: webdepth.py not found beside the engine ($SCRIPT_DIR) — skipped."; return 0
+    stage_note content-scan missing-tool "webdepth.py not found beside the engine"; warn "content scan: webdepth.py not found beside the engine ($SCRIPT_DIR) — skipped."; return 0
   fi
   local hx=() f
   for f in "${HTTPX_JSON:-}" "${HTTPX_SUBS_JSON:-}"; do [ -s "$f" ] && hx+=( "$f" ); done
   if [ "${#hx[@]}" -eq 0 ]; then
-    info "content scan: no live web URLs from httpx — nothing to scan."; return 0
+    stage_note content-scan no-input "no live web services"; info "content scan: no live web URLs from httpx — nothing to scan."; return 0
   fi
   mkdir -p "$CONTENT_DIR/ferox" "$NUC_DIR" 2>/dev/null || { warn "content scan: cannot create $CONTENT_DIR."; return 0; }
   if ! stage_should_run content-scan "$CONTENT_HITS"; then
@@ -7287,7 +7329,7 @@ run_content_scan_stage() {
     head -n "$CONTENT_MAX_HOSTS" "$targets" > "$targets.cap" && mv -f "$targets.cap" "$targets"; n="$CONTENT_MAX_HOSTS"
   fi
   if [ "$n" -eq 0 ]; then
-    info "content scan: no eligible web hosts (appliance/parked/excluded hosts are skipped) — nothing to scan."
+    stage_note content-scan no-input "no eligible web hosts (appliance, parked or excluded only)"; info "content scan: no eligible web hosts (appliance/parked/excluded hosts are skipped) — nothing to scan."
     mark_done content-scan; return 0
   fi
 
@@ -7364,12 +7406,12 @@ run_cms_scan_stage() {
     info "cms scan: off (--cms-scan off given)."; return 0
   fi
   if [ ! -r "$SCRIPT_DIR/webdepth.py" ]; then
-    warn "cms scan: webdepth.py not found beside the engine ($SCRIPT_DIR) — skipped."; return 0
+    stage_note cms-scan missing-tool "webdepth.py not found beside the engine"; warn "cms scan: webdepth.py not found beside the engine ($SCRIPT_DIR) — skipped."; return 0
   fi
   local hx=() f
   for f in "${HTTPX_JSON:-}" "${HTTPX_SUBS_JSON:-}"; do [ -s "$f" ] && hx+=( "$f" ); done
   if [ "${#hx[@]}" -eq 0 ]; then
-    info "cms scan: no live web URLs from httpx — nothing to scan."; return 0
+    stage_note cms-scan no-input "no live web services"; info "cms scan: no live web URLs from httpx — nothing to scan."; return 0
   fi
   mkdir -p "$CMS_DIR" "$NUC_DIR" 2>/dev/null || { warn "cms scan: cannot create $CMS_DIR."; return 0; }
   if ! stage_should_run cms-scan "$CMS_INVENTORY"; then
@@ -7386,7 +7428,7 @@ run_cms_scan_stage() {
   [ "$EXCL_N" -gt 0 ] && excl_filter "$sites" "$sites" >/dev/null
   n="$(count "$sites")"
   if [ "$n" -eq 0 ]; then
-    info "cms scan: no WordPress, Drupal or Joomla site fingerprinted by httpx (after --exclude) — nothing to scan."
+    stage_note cms-scan no-input "no WordPress, Drupal or Joomla site fingerprinted"; info "cms scan: no WordPress, Drupal or Joomla site fingerprinted by httpx (after --exclude) — nothing to scan."
     mark_done cms-scan; return 0
   fi
   if [ "$CMS_MAX" -gt 0 ] && [ "$n" -gt "$CMS_MAX" ]; then
@@ -7398,7 +7440,7 @@ run_cms_scan_stage() {
   # nags about wpscan/droopescan. Without tools the sites are still listed in
   # the CMS inventory (nuclei's CMS templates cover them).
   if [ -z "${WPSCAN_BIN:-}" ] && [ -z "${DROOPESCAN_BIN:-}" ]; then
-    warn "cms scan: $n CMS site(s) found but neither wpscan nor droopescan is installed — inventory only (install: $0 --install-deps)."
+    stage_note cms-scan partial "$n CMS site(s) inventoried only: wpscan and droopescan not installed"; warn "cms scan: $n CMS site(s) found but neither wpscan nor droopescan is installed — inventory only (install: $0 --install-deps)."
     alert missing "cms scan: wpscan/droopescan not found — $n CMS site(s) inventoried, not deep-scanned."
   fi
   local tlim; tlim="${CMS_TIME_MIN:-$([ "$PROFILE" = external ] && echo 15 || echo 20)}"
@@ -7786,11 +7828,11 @@ else
   build_tls_targets "$TLS_TARGETS"
   TLSN=$(count "$TLS_TARGETS")
   if [ -z "$TLSX_BIN" ]; then
-    warn "tlsx not found — TLS certificate/protocol checks skipped (install: go install github.com/projectdiscovery/tlsx/cmd/tlsx@latest, or --install-deps). Header checks still run."
+    stage_note tls partial "tlsx not installed: certificate/protocol checks skipped, header checks ran"; warn "tlsx not found — TLS certificate/protocol checks skipped (install: go install github.com/projectdiscovery/tlsx/cmd/tlsx@latest, or --install-deps). Header checks still run."
     alert missing "tlsx not found — TLS certificate/protocol checks skipped (header checks still ran)."
     : > "$TLSX_JSON"
   elif [ "$TLSN" -eq 0 ]; then
-    info "TLS: no TLS ports or https URLs to check."
+    stage_note tls no-input "no TLS ports or https URLs to check"; info "TLS: no TLS ports or https URLs to check."
     : > "$TLSX_JSON"; mark_done tls
   elif stage_should_run tls "$TLSX_JSON"; then
     info "Using tlsx: $TLSX_BIN"
@@ -7980,7 +8022,7 @@ else
   REPORT_TEMPLATE_MAX_AGE="$TEMPLATE_MAX_AGE_DAYS" \
   REPORT_TEMPLATE_AGE_DAYS="$TEMPLATE_AGE_DAYS" \
   REPORT_TEMPLATE_AGE_STATE="$TEMPLATE_AGE_STATE" \
-  REPORT_FEAT="$(feat_string)" \
+  REPORT_FEAT="$(feat_string)" REPORT_STAGE_ORIGIN="$STAGE_ORIGIN" REPORT_MODE="$MODE" \
   REPORT_VER="v${VERSION}" \
   REPORT_VNMAP="$(tool_ver "$NMAP_BIN" --version)" \
   REPORT_VHTTPX="$(tool_ver "$HTTPX_BIN" -version)" \

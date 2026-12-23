@@ -15,6 +15,14 @@ client report in `<outdir>/<client>_<ts>/<client>_summary_<ts>/`:
   organisation listed first. The executive summary carries a one-line count.
   The raw result is `ownership.tsv`.
 
+- **Scan coverage** (v4.21): every stage with a status and reason (completed
+  with its finding count, off and by which setting, not applicable, skipped
+  because a tool was missing or there was nothing to test, partial, failed, or
+  did not finish), plus **Targets not fully tested** (hosts with no open ports,
+  WAF-blocked web services, the do-not-touch list). When nothing is found but a
+  stage was skipped or partial, the rating reads "Incomplete coverage". The
+  engine's raw notes are in `stage_notes.tsv`.
+
 - **Per-finding confidence and closure** (v4.20): every finding states its
   confidence (confirmed / observed / unverified, from the recorded verdict, with
   a "To confirm" step where needed), why it has its rating, what counts as
@@ -268,6 +276,7 @@ timestamp (`<ts>` = `YYYYmmdd_HHMMSS`):
                              run-outcome.json (early exits),
                              ownership.tsv (v4.18 target-ownership check),
                              host_leads.tsv (v4.19 referenced hosts not in scope),
+                             stage_notes.tsv (v4.21 why a stage skipped or was partial),
                              diff.md, diff.json, facts.json, stages/,
                              exports/ (hosts, services, web, findings, checks,
                              changes .csv + <client>_<ts>.xlsx,

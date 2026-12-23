@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+- **v4.21.0 — a reason for every stage that did not fully run** ("no findings" is never confused with "not tested").
+  - The coverage table (HTML, and now also in `report.md` as **Scan coverage**) gives each stage a status and a reason: **Completed** (with its finding count), **Off** (and what turned it off: the mode, the config file or the command line with the flag, the profile default, or the thorough-mode content-discovery prompt), **Not applicable**, **Skipped — tool missing**, **Skipped — nothing to test**, **Partial** (time budget, site cap, a helper tool missing, lookup errors, or the gaps the stage reports already recorded), **Failed**, or **Did not finish** (on, but no completion marker).
+  - The engine records these as they happen: a short note at about 50 skip points (`<summary>/stage_notes.tsv`), and which setting set each stage switch. A stage that runs again drops its older notes, so an install-then-resume never keeps a stale "tool missing".
+  - New **Targets not fully tested** list: hosts with no open ports, web services that only answered with a WAF/edge block page, and the do-not-touch list.
+  - The overall rating now reads **Incomplete coverage** instead of **No findings observed** when nothing was found but a stage was skipped for a missing tool, partial, failed or did not finish ("nothing to test" alone does not count). An executive-summary line counts the stages by status, and real gaps are added to Limitations.
+  - Tuned on a real external scan: Nuclei and screenshots shown as partial (unresponsive targets, failed captures), 6 Cloudflare-blocked web services and 2 hosts with no open ports listed. Older runs without notes still render (stage on/off from the saved map; "did not finish" is only claimed when completion markers exist).
+  - The stage map gains `httpx`. Tests: `tests/test_skipreasons.sh` (29 checks).
+
 - **v4.20.0 — confidence, rationale and closure ask for every finding.**
   - Each finding in the report now says **how sure the result is** in plain words, from the recorded verdict: confirmed (re-run reproduced it, default login worked, secret valid live, takeover answered unclaimed), observed (seen directly, or found in one pass) or unverified (version-only match, content not inspected, secret not tested live, check undecided), with a **To confirm** step where one is needed. Mixed groups say how many instances are which.
   - **Why this rating:** where the severity comes from (CVSS, the nuclei template author, or r3conforg3's own check), whether it is reachable from the internet or the internal test position, and whether it counts toward the overall rating (unconfirmed instances do not, as since v4.17.1).

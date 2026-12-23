@@ -605,7 +605,7 @@ def build_method():
         steps.append(("Referenced hosts", "host names found in the scanned sites' JavaScript, root HTML, Content-Security-Policy, redirect and CORS headers and crawl URLs were compared with the scope; names not in scope were classified as client-related, cloud resource, internal-name leak or third-party (common vendors dropped). Built offline from saved responses; none of these hosts was contacted."))
     if on("subdomains"):
         steps.append(("Subdomain discovery", "passive enumeration of the seed domain(s); only subdomains resolving into scope were web-scanned. Out-of-scope names were never contacted beyond DNS."))
-    steps.append(("Reporting", "findings were de-duplicated to a stable fingerprint (rule + host + path/params), bundled with their evidence (request/response, matcher output, screenshot), and compared against the previous run for this client (New / Still observed / No longer observed). Each finding states its confidence (from the recorded verdict), why it has its rating, the fix, a retest command and what counts as closed; unconfirmed findings are listed under Findings awaiting confirmation, and every instance is in exports/closure-tracker.csv for remediation tracking."))
+    steps.append(("Reporting", "findings were de-duplicated to a stable fingerprint (rule + host + path/params), bundled with their evidence (request/response, matcher output, screenshot), and compared against the previous run for this client (New / Still observed / No longer observed). Each finding states its confidence (from the recorded verdict), why it has its rating, the fix, a retest command and what counts as closed; unconfirmed findings are listed under Findings awaiting confirmation, and every instance is in exports/closure-tracker.csv for remediation tracking. The Scan coverage section gives every stage a status and reason (off and by which setting, skipped because a tool was missing or there was nothing to test, partial, failed, or completed), and lists targets that could not be fully tested; only a completed stage is reported as having no findings."))
     return steps
 METHOD = build_method()
 
@@ -632,6 +632,127 @@ cgroups_n = sum(len(checks[s]) for s in SEV_ORDER)
 # directly observed problem and used to be left out of the rating entirely).
 check_counts = {s: sum(len(g["affected"]) for g in checks[s]) for s in SEV_ORDER}
 _rating_counts = {s: _rated[s] + check_counts[s] for s in SEV_ORDER}
+# ---- v4.21: why each stage ran, partly ran, or did not run ----------------
+# Sources, all recorded by the engine: the stage on/off map (feat), which
+# setting turned a stage off (stage_origin: mode / config file / command line),
+# run-time notes from the stage itself (<summary>/stage_notes.tsv: tool missing,
+# nothing to test, time budget, errors), completion markers (.done/) and the
+# per-stage gaps the stage reports recorded. "No findings" is only ever said of
+# a stage that completed.
+_mode = coverage.get("mode") or E("REPORT_MODE", "")
+_prof = meta["profile"] or "internal"
+stage_origin = {}
+for _kv in ((coverage.get("stage_origin") if "stage_origin" in coverage else E("REPORT_STAGE_ORIGIN", "")) or "").split(";"):
+    if "=" in _kv:
+        _k, _v = _kv.split("=", 1); stage_origin[_k.strip()] = _v.strip()   # last setting wins
+stage_notes = {}
+_sn = os.path.join(summary_dir, "stage_notes.tsv")
+if os.path.isfile(_sn):
+    _rows = []
+    for _ln in open(_sn, errors="replace"):
+        _c = _ln.rstrip("\n").split("\t")
+        if len(_c) >= 3 and _c[0]: _rows.append((_c[0], _c[1], _c[2], _c[3] if len(_c) > 3 else ""))
+    _latest = {}
+    for _k, _st, _r, _inv in _rows: _latest[_k] = max(_latest.get(_k, ""), _inv)
+    for _k, _st, _r, _inv in _rows:
+        if _inv == _latest[_k] and (_st, _r) not in stage_notes.setdefault(_k, []):
+            stage_notes[_k].append((_st, _r))
+try:
+    _stage_gaps = json.load(open(os.path.join(summary_dir, "stages", "coverage.json"))).get("stages", {})
+except Exception:
+    _stage_gaps = {}
+_done_dir = os.path.join(summary_dir, ".done")
+_have_done = os.path.isdir(_done_dir)
+
+# feat key, completion marker(s), label, findings source(s), stage-report gap key
+COV_STAGES = [
+    ("owner-check", ["owner-check"], "Target ownership check", [], ""),
+    ("subdomains", ["subs-web", "subs"], "Subdomain enumeration and web scan", ["@subs"], ""),
+    ("httpx", ["httpx"], "Web service discovery (httpx)", [], ""),
+    ("gowitness", ["gowitness"], "Screenshots (gowitness)", [], "screenshots"),
+    ("tls", ["tls"], "TLS & security headers", [], ""),
+    ("nuclei", ["nuclei"], "Nuclei vulnerability templates", ["main"], "nuclei"),
+    ("default-login", ["default-login"], "Default-login against admin panels", ["default-login"], "default-login"),
+    ("js-sweep", ["js-secrets"], "JavaScript sweep (endpoints & secrets)", ["js-secret", "parked"], ""),
+    ("crawl-nuclei", ["crawl-nuclei"], "Crawl-to-Nuclei (DAST on crawled endpoints)", ["crawl-nuclei"], ""),
+    ("udp-scan", ["udp"], "UDP service scan", ["udp-service"], "udp"),
+    ("net-checks", ["net-checks"], "SMB / LDAP network checks", ["net-check"], "network-checks"),
+    ("svc-checks", ["svc-checks"], "Unauthenticated service checks", ["svc-check"], ""),
+    ("dns-checks", ["dns-checks"], "DNS & email hygiene + takeover", ["dns-check"], ""),
+    ("bucket-checks", ["bucket-checks"], "Cloud storage bucket probing", ["cloud-bucket"], ""),
+    ("content-scan", ["content-scan"], "Content discovery (feroxbuster)", ["content-discovery"], ""),
+    ("cms-scan", ["cms-scan"], "CMS deep scan (WPScan / droopescan)", ["cms-scan"], ""),
+]
+_src_n = {}
+for _rec in canonical:
+    _key = "@subs" if _rec.get("scope") == "subs" else (_rec.get("source") or "")
+    _src_n[_key] = _src_n.get(_key, 0) + 1
+STATE_ORDER = ["Failed", "Did not finish", "Skipped — tool missing", "Partial", "Skipped — nothing to test",
+               "Not applicable", "Off", "Completed"]
+_NOTE_STATE = {"failed": "Failed", "missing-tool": "Skipped — tool missing", "partial": "Partial",
+               "no-input": "Skipped — nothing to test", "n/a": "Not applicable"}
+
+def _off_reason(key):
+    o = stage_origin.get(key, "")
+    if o:
+        if o.startswith("thorough mode"): return "content discovery asks first in thorough mode: " + o.split(":", 1)[1].strip()
+        return "turned off by the %s (%s)" % (o.split(":", 1)[0], o.split(":", 1)[1].strip() if ":" in o else o)
+    if key in ("dns-checks", "bucket-checks", "subdomains"):
+        return "external profile only" if _prof != "external" else "needs --domains (no seed domain given)"
+    if key == "net-checks" and _prof == "external": return "internal profile only (SMB/LDAP are LAN checks; exposed 445/389 is still reported as a finding)"
+    if key == "crawl-nuclei": return "off by default: active testing of crawled endpoints only runs when you turn it on (--crawl-to-nuclei on)"
+    if key == "content-scan": return "off by default (--content-scan on to include it)"
+    if key == "js-sweep" and _prof == "external": return "off by default on the external profile (--js-scan on)"
+    if key == "default-login": return "off by default on the %s profile (--default-login to include it)" % _prof
+    if key == "owner-check": return "off by default on the %s profile (--owner-check on)" % _prof
+    return "off by default for the %s profile%s" % (_prof, (" / %s mode" % _mode) if _mode else "")
+
+stage_status = []   # (label, state, reason)
+for key, markers, label, srcs, gapkey in COV_STAGES:
+    st = feat.get(key, "")
+    if not st:
+        continue
+    if st == "off":
+        stage_status.append((label, "Off", _off_reason(key))); continue
+    notes = [n for m in markers for n in stage_notes.get(m, [])]
+    gap = (_stage_gaps.get(gapkey) or {}) if gapkey else {}
+    if notes:
+        states = [_NOTE_STATE.get(n[0], "Partial") for n in notes]
+        state = min(states, key=STATE_ORDER.index)
+        if state in ("Skipped — nothing to test", "Not applicable") and len(set(states)) == 1 and \
+                any(srcs) and sum(_src_n.get(x, 0) for x in srcs):
+            state = "Partial"
+        stage_status.append((label, state, "; ".join(dict.fromkeys(n[1] for n in notes)) + "."))
+    elif gap.get("gap"):
+        stage_status.append((label, "Partial", gap.get("detail") or "the stage recorded errors or gaps"))
+    elif _have_done and not any(os.path.isfile(os.path.join(_done_dir, m)) for m in markers):
+        stage_status.append((label, "Did not finish", "no completion record: the stage was interrupted, failed, or stopped without saying why (see run.log)"))
+    else:
+        n = sum(_src_n.get(x, 0) for x in srcs)
+        stage_status.append((label, "Completed", ("%d finding(s)" % n) if n else ("no findings" if srcs else "")))
+_gap_states = [x for x in stage_status if x[1] not in ("Completed", "Off", "Not applicable")]
+_real_gaps = [x for x in _gap_states if x[1] != "Skipped — nothing to test"]
+if stage_status:
+    _cnt = {}
+    for _l, _st, _r in stage_status: _cnt[_st] = _cnt.get(_st, 0) + 1
+    _bits = ["%d %s" % (_cnt[k], k.lower()) for k in STATE_ORDER if _cnt.get(k)]
+    coverage_notes.append(("Stage coverage", ", ".join(_bits) + "." + (
+        " Stages that did not fully complete are listed with the reason under Scan coverage; checks they did not run are absent, not passed."
+        if _gap_states else "")))
+    if _real_gaps: has_coverage_gaps = True
+
+# Targets that were not (fully) tested, and why.
+target_gaps = []   # (target, reason)
+for _x in hosts:
+    if not _x["ports"]:
+        target_gaps.append((_x["addr"], "no open ports found (host down, or every port filtered or closed): no service checks were possible"))
+for _u, _st, _ti, _te in web:
+    if waf_blocked(_st, _ti, _te):
+        target_gaps.append((_u, "a WAF / edge block page answered (HTTP %s): checks against it test the WAF, not the application" % _st))
+if E("REPORT_EXCL", ""):
+    target_gaps.append(("do-not-touch list", "excluded from every stage: %s" % E("REPORT_EXCL", "")))
+write_tracker()
+exports = sorted(os.path.basename(x) for x in glob.glob(os.path.join(summary_dir, "exports", "*")))
 POSTURE, POSTURE_COLOR, POSTURE_LINE = posture(_rating_counts)
 _n_rated, _n_unconf, _n_chk = sum(_rated.values()), sum(_unconf.values()), sum(check_counts.values())
 _rn = []
@@ -651,8 +772,7 @@ if dj and os.path.isfile(dj):
     except Exception: diff = None
 DIFF_TITLE = {"hosts": "Hosts", "services": "Open services", "web": "Web services", "findings": "nuclei findings", "checks": "TLS & header checks"}
 excl_note = E("REPORT_EXCL", "")
-write_tracker()
-exports = sorted(os.path.basename(x) for x in glob.glob(os.path.join(summary_dir, "exports", "*")))
+
 
 # ---- gowitness screenshots ----------------------------------------------
 gw_dir = E("REPORT_GW_DIR", "")
@@ -959,6 +1079,26 @@ if top_risks:
 else:
     w("_No ranked risks — no critical/high/medium/low findings were reported._")
 w("")
+
+if stage_status:
+    w("## Scan coverage")
+    w("")
+    w("What ran, what did not, and why. A stage that is off, skipped or partial did not clear its checks: they are absent from the findings.")
+    w("")
+    w("| Stage | Status | Reason |")
+    w("|---|---|---|")
+    for _label, _state, _reason in stage_status:
+        w("| %s | %s | %s |" % (md_escape(_label), _state, md_escape(_reason) or "–"))
+    w("")
+    if target_gaps:
+        w("**Targets not fully tested**")
+        w("")
+        w("| Target | Why |")
+        w("|---|---|")
+        for _t, _r in target_gaps[:300]:
+            w("| %s | %s |" % (md_escape(_t), md_escape(_r)))
+        if len(target_gaps) > 300: w(""); w("_… %d more._" % (len(target_gaps) - 300))
+        w("")
 
 if discovery:
     w("## Host and service discovery")
@@ -1602,17 +1742,29 @@ _tmax   = coverage.get("template_max_age",   E("REPORT_TEMPLATE_MAX_AGE", ""))
 a("<h2>Scan coverage &amp; limitations</h2>")
 a("<p class='muted'>What this run was configured to do, and what limited it — so the completeness of the result can be judged. "
   "A stage shown <b>off</b> was not run and its checks are absent from the findings, not cleared.</p>")
-a("<table><tr><th>Stage</th><th>Status</th></tr>")
-for _key, _label in STAGE_ROWS:
-    _st = feat.get(_key, "")
-    if _st == "on":
-        _cell = "<span class='pill' style='background:#2e7d32'>on</span>"
-    elif _st == "off":
-        _cell = "<span class='muted'>off</span>"
-    else:
-        _cell = "<span class='muted'>n/a</span>"
-    a("<tr><td>%s</td><td>%s</td></tr>" % (h(_label), _cell))
-a("</table>")
+STATE_COL = {"Completed": "#2e7d32", "Partial": "#b45309", "Failed": "#b91c1c", "Did not finish": "#b91c1c",
+             "Skipped — tool missing": "#b45309", "Skipped — nothing to test": "#64748b", "Not applicable": "#64748b", "Off": "#475569"}
+if stage_status:
+    a("<table><tr><th>Stage</th><th>Status</th><th>Reason</th></tr>")
+    for _label, _state, _reason in stage_status:
+        a("<tr><td>%s</td><td><span class='pill' style='background:%s'>%s</span></td><td>%s</td></tr>"
+          % (h(_label), STATE_COL.get(_state, "#6b7280"), h(_state), h(_reason) or "<span class='muted'>—</span>"))
+    a("</table>")
+else:
+    a("<table><tr><th>Stage</th><th>Status</th></tr>")
+    for _key, _label in STAGE_ROWS:
+        _st = feat.get(_key, "")
+        _cell = ("<span class='pill' style='background:#2e7d32'>on</span>" if _st == "on" else
+                 "<span class='muted'>off</span>" if _st == "off" else "<span class='muted'>n/a</span>")
+        a("<tr><td>%s</td><td>%s</td></tr>" % (h(_label), _cell))
+    a("</table>")
+if target_gaps:
+    a("<p><b>Targets not fully tested</b></p>")
+    a("<table><tr><th>Target</th><th>Why</th></tr>")
+    for _t, _r in target_gaps[:300]:
+        a("<tr><td>%s</td><td>%s</td></tr>" % (h(_t), h(_r)))
+    a("</table>")
+    if len(target_gaps) > 300: a("<p class='muted'>… %d more.</p>" % (len(target_gaps) - 300))
 if _nscan:
     if _npriv == "1":
         a("<p><b>nmap privilege.</b> SYN scan (<code>%s</code>), privileged via <b>%s</b> — OS detection (<code>-O</code>) and a full UDP sweep were available.</p>"
@@ -1639,6 +1791,8 @@ elif _tstate == "missing":
 _off = [lab for k, lab in STAGE_ROWS if feat.get(k) == "off"]
 if _off:
     _lims.append("Stages not run: %s." % h(", ".join(_off)))
+for _label, _state, _reason in _real_gaps:
+    _lims.append("%s: %s — %s" % (h(_label), h(_state.lower()), h(_reason)))
 if has_coverage_gaps:
     _lims.append("Some completed stages recorded coverage gaps (see <b>Recorded coverage</b> in the executive summary).")
 if _lims:

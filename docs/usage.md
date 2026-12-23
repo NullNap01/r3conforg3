@@ -709,6 +709,16 @@ bash r3conforg3.sh -c acme --profile external --targets ips.txt --owner "Acme Lt
 - `--owner-check off` skips it; `--owner-check on` turns it on for the internal
   profile (only public addresses are looked up). Results: `<summary>/ownership.tsv`.
 
+### Why a stage did not run (v4.21)
+
+The report's **Scan coverage** table says, for every stage, whether it
+completed, was off (and which setting turned it off: the mode, the config file
+or the command line), was skipped because a tool was missing or there was
+nothing to test, ran only partly, or failed, and lists targets that could not be
+fully tested (no open ports, WAF block pages, excluded). Use it to plan a
+rerun: install the missing tool, then `--resume` (or `--force <stage>`), and
+the old "tool missing" label is replaced by the new result.
+
 ### Finding confidence and closure (v4.20)
 
 Every finding in the report says how sure the result is (confirmed, observed or

@@ -15,6 +15,14 @@ client report in `<outdir>/<client>_<ts>/<client>_summary_<ts>/`:
   organisation listed first. The executive summary carries a one-line count.
   The raw result is `ownership.tsv`.
 
+- **Per-finding confidence and closure** (v4.20): every finding states its
+  confidence (confirmed / observed / unverified, from the recorded verdict, with
+  a "To confirm" step where needed), why it has its rating, what counts as
+  closed, and a retest command for each affected target. Unconfirmed instances
+  are also listed under **Findings awaiting confirmation**, and every instance
+  is in `exports/closure-tracker.csv` (with status / owner / due columns for
+  remediation tracking). Built from the recorded results; nothing is re-tested.
+
 - **Referenced hosts not in scope** (v4.19): host names the scanned sites refer
   to in their JavaScript, page HTML, CSP, redirect and CORS headers that are not
   in the scan's scope, classified as internal-name leaks, client-related, cloud
@@ -262,7 +270,8 @@ timestamp (`<ts>` = `YYYYmmdd_HHMMSS`):
                              host_leads.tsv (v4.19 referenced hosts not in scope),
                              diff.md, diff.json, facts.json, stages/,
                              exports/ (hosts, services, web, findings, checks,
-                             changes .csv + <client>_<ts>.xlsx)
+                             changes .csv + <client>_<ts>.xlsx,
+                             closure-tracker.csv from v4.20)
                              (+ console.log when run through the TUI)
 ```
 
@@ -320,6 +329,7 @@ Stage 5 writes `<client>_summary_<ts>/exports/`:
 | `findings.csv` | nuclei finding instance: severity, CVSS, vector, CVE, CWE, template, host, port, verdict, description, remediation, references |
 | `checks.csv` | TLS/header issue: severity, check, CWE, target, detail, description, remediation |
 | `changes.csv` | change since the previous run (when there is one) |
+| `closure-tracker.csv` (v4.20, written by the report step; CSV only) | affected finding instance: confidence, counts toward rating, to-confirm step, remediation, retest command, closed-when, and blank status / owner / due / notes for remediation tracking |
 
 `<client>_<ts>.xlsx` holds the same tables as sheets, with a bold, frozen
 header row and filters. It is written by plain Python, so no extra packages

@@ -59,7 +59,7 @@
 
 set -uo pipefail
 
-VERSION="4.19.0"
+VERSION="4.20.0"
 
 # Startup trace (set by r3conforg3_tui.sh, or by hand: R3CONFORG3_TRACE=/tmp/t.log).
 # Traces only the setup phase, up to the "Client:" line, so a slow or stuck

@@ -341,6 +341,13 @@ if cur["findings"]:
     except Exception: pass
 for fid, rec in cur["findings"].items():
     ev = rec.pop("_ev", {}) or {}
+    # v4.20: keep the one-line command that produced a non-nuclei finding (service,
+    # SMB/LDAP, UDP, DNS checks, WPScan …) so the report can offer it as the retest.
+    # nuclei records carry a raw HTTP request instead (multi-line), so they never match.
+    _rq = ev.get("request") if isinstance(ev.get("request"), str) else ""
+    _rq = _rq.strip()
+    rec["command"] = _rq if (_rq and "\n" not in _rq and len(_rq) <= 400
+                             and rec.get("source") not in ("main", "subs", "crawl-nuclei")) else ""
     shot = shotmap.get(rec.get("hostport", ""))
     rec["screenshot"] = os.path.relpath(shot, SUM) if shot and os.path.isfile(shot) else ""
     rec["evidence_file"] = ""

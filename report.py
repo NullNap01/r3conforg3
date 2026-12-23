@@ -288,7 +288,9 @@ for rec in canonical:
             "refs": (rec.get("references") or [])[:5], "src": rec.get("source", ""),
             "fid": rec.get("id", ""), "screenshot": rec.get("screenshot", ""),
             "evidence_file": rec.get("evidence_file", ""), "extracted": rec.get("extracted") or [],
-            "dupes": rec.get("dupes", 1)}
+            "dupes": rec.get("dupes", 1), "cmd": rec.get("command", ""),
+            "target": rec.get("matched") or rec.get("hostport") or "", "host": rec.get("host", ""),
+            "port": str(rec.get("port") or ""), "sev": sev}
     if not is_subs and rec.get("verdict"):
         vcounts[rec["verdict"]] = vcounts.get(rec["verdict"], 0) + 1
     if (rec.get("verdict") or "") in UNCONFIRMED: _unconf[sev] += 1
@@ -309,13 +311,198 @@ def group_findings(fd):
                 g = dict(it); g["affected"] = []; idx[it["tid"] or it["name"]] = g; groups[s].append(g)
             g["affected"].append({"m": it["matched"], "v": it.get("verdict", ""),
                                   "shot": it.get("screenshot", ""), "ev": it.get("evidence_file", ""),
-                                  "extracted": it.get("extracted", [])})
+                                  "extracted": it.get("extracted", []), "fid": it.get("fid", ""),
+                                  "cmd": it.get("cmd", ""), "target": it.get("target", ""),
+                                  "host": it.get("host", ""), "port": it.get("port", ""), "sev": s})
         def cv(g):
             try: return -float(g["cvss"])
             except Exception: return 0.0
         groups[s].sort(key=lambda g: (cv(g), -len(g["affected"]), g["name"]))
     return groups
 fgroups = group_findings(findings)
+
+# ---- v4.20: confidence, rating rationale and closure ask per finding -------
+# Built only from what the run recorded (verdicts, sources, the reproducing
+# command); nothing here re-tests or exploits anything.
+import shlex
+_EXTP = E("REPORT_PROFILE", "") == "external"
+# verdict -> (confidence level, what it means, what to do before reporting it)
+VERDICT_INFO = {
+    "confirmed (default login)": ("Confirmed", "a login with default credentials succeeded", ""),
+    "confirmed (secret)": ("Confirmed", "the secret was checked live with its provider and is valid", ""),
+    "confirmed (takeover)": ("Confirmed", "the DNS name points at a third-party service that answers as unclaimed", ""),
+    "confirmed (enumerated)": ("Confirmed", "the data was actually retrieved (for example, user names listed)", ""),
+    "confirmed": ("Confirmed", "a second, independent run of the same check reproduced it", ""),
+    "secret (unverified)": ("Unverified", "a string in a secret's format was found but not tested against its provider",
+                            "Check with the client whether the key is real and active before reporting it as live."),
+    "needs manual check": ("Unverified", "matched on a version number only; vendors often back-port fixes without changing it",
+                           "Confirm the installed patch level (with the client or an authenticated check)."),
+    "version-match (verify)": ("Unverified", "matched on a version number only; vendors often back-port fixes without changing it",
+                               "Confirm the installed version and that the vulnerable component is in use."),
+    "verify": ("Unverified", "the check could not decide automatically",
+               "Confirm by hand or with the client."),
+    "unverified (content)": ("Unverified", "the path answered, but its content was not inspected",
+                             "Open the URL and check it really exposes something sensitive."),
+    "not reproduced": ("Not reproduced", "seen once, but a second run of the same check did not hit again (flaky or a false positive)",
+                       "Re-run the check by hand; drop the finding if it does not reproduce."),
+    "detected": ("Observed", "found in a single pass; only critical and high findings are re-run automatically", ""),
+    "default page (exposed)": ("Observed", "a default or parked web page is being served", ""),
+}
+def verdict_info(v):
+    if v in VERDICT_INFO: return VERDICT_INFO[v]
+    if v.startswith("observed"): return ("Observed", "the response showed it directly; no exploit was attempted", "")
+    if v.startswith("confirmed"): return ("Confirmed", "the check established it directly", "")
+    if not v: return ("Observed", "found in a single pass", "")
+    return ("Unverified", v, "Confirm by hand before reporting.")
+
+SOURCE_LABEL = {"main": "nuclei", "subs": "nuclei", "crawl-nuclei": "nuclei (crawl)", "default-login": "default-login",
+                "js-secret": "JS secret", "parked": "default-page", "exposure": "port-exposure", "net-check": "SMB / LDAP",
+                "udp-service": "UDP service", "svc-check": "service", "dns-check": "DNS", "cloud-bucket": "cloud-storage",
+                "content-discovery": "content-discovery", "cms-scan": "CMS (WPScan / droopescan)"}
+NUCLEI_SOURCES = {"main", "subs", "crawl-nuclei", "default-login"}
+
+def confidence_line(g):
+    vc = {}
+    for inst in g["affected"]:
+        vc[inst["v"]] = vc.get(inst["v"], 0) + 1
+    n = len(g["affected"]); bits = []; todo = []
+    for v in ordered_verdicts({k: c for k, c in vc.items() if k}) + ([""] if vc.get("") else []):
+        lvl, meaning, step = verdict_info(v)
+        bits.append("%s%s: %s" % (lvl, (" on %d of %d" % (vc[v], n)) if len(vc) > 1 or n > 1 else "", meaning))
+        if step and step not in todo: todo.append(step)
+    return "; ".join(bits) + ".", " ".join(todo)
+
+def rating_line(g, sev):
+    src = g.get("src", "")
+    rated = sum(1 for i in g["affected"] if i["v"] not in UNCONFIRMED); n = len(g["affected"])
+    if g.get("cvss", "") != "":
+        basis = "CVSS %s from the %s" % (g["cvss"], "nuclei template" if src in NUCLEI_SOURCES else "advisory")
+    elif src in NUCLEI_SOURCES:
+        basis = "severity set by the nuclei template author"
+    else:
+        basis = "severity set by r3conforg3's %s check" % SOURCE_LABEL.get(src, src or "")
+    reach = "reachable from the internet" if _EXTP else "reachable from the internal test position"
+    if sev in ("info", "unknown"):
+        counted = "Informational: it does not affect the overall rating."
+    elif rated == n:
+        counted = "Counts toward the overall rating."
+    elif rated == 0:
+        counted = "Not counted in the overall rating until it is confirmed."
+    else:
+        counted = "%d of %d instance(s) count toward the overall rating; the rest wait for confirmation." % (rated, n)
+    return "%s — %s; %s. %s" % (sev.capitalize(), basis, reach, counted)
+
+def _q(x): return shlex.quote(str(x))
+def _url_or(t, host, port):
+    if re.match(r"^[a-z][a-z0-9+.-]*://", t or "", re.I): return t
+    return t or ("%s:%s" % (host, port) if port else host)
+def runnable(cmd, src, host, port):
+    """Stages record what they ran, sometimes as a description ("nmap --script X
+    against host:port"). Return a runnable command, or '' when it is not one."""
+    c = (cmd or "").strip()
+    m = re.match(r"^nmap --script (\S+) against (\S+)$", c)
+    if m:
+        h_, _, p_ = m.group(2).rpartition(":")
+        if not h_ or not p_.isdigit(): h_, p_ = m.group(2), port
+        return "nmap -Pn %s%s--script %s %s" % ("-sU " if src == "udp-service" else "", ("-p %s " % _q(p_)) if p_ else "",
+                                               _q(m.group(1)), _q(h_))
+    m = re.match(r"^showmount -e\b.* against (\S+)$", c)
+    if m: return "showmount -e %s" % _q(m.group(1))
+    if host: c = c.replace("<host>", host)
+    c = re.sub(r"\s+\([^()]*\)$", "", c)
+    if not c or re.search(r" against | detected |<[a-z]+>|\u2014|\(port scan\)", c): return ""
+    return c
+
+def retest(g, inst):
+    """(command, closed-when) for one affected instance. Command may be ''."""
+    src = g.get("src", ""); tid = g.get("tid", ""); t = inst.get("target") or inst.get("m", "")
+    host, port = inst.get("host", ""), inst.get("port", "")
+    if src == "exposure" and host and port:
+        return ("nmap -Pn -sT -p %s %s" % (_q(port), _q(host)),
+                "the port shows closed or filtered from %s" % ("the internet" if _EXTP else "the test position"))
+    if src in ("cloud-bucket", "content-discovery"):
+        return ("curl -sk -o /dev/null -w '%%{http_code}\\n' %s" % _q(_url_or(t, host, port)),
+                "anonymous requests get 401, 403 or 404" + (" (or the path no longer exposes sensitive content)" if src == "content-discovery" else ""))
+    if src == "parked":
+        return ("curl -sk %s | head -c 1500" % _q(_url_or(t, host, port)),
+                "the default page is gone (removed, redirected, or serving the real site)")
+    if src == "js-secret":
+        return ("curl -sk %s" % _q(_url_or(t, host, port)),
+                "the key is revoked or rotated at its provider (removing it from the file alone does not revoke it) and no longer appears in the file")
+    if src == "dns-check":
+        name = host or re.sub(r"^[a-z]+://|[:/].*$", "", t)
+        if "takeover" in tid or tid == "dns-dangling-cname":
+            return ("dig +short CNAME %s" % _q(name), "the dangling record is removed, or the resource it points at is reclaimed by the client")
+        if tid == "dns-third-party-cname":
+            return ("dig +short CNAME %s" % _q(name), "the client confirms the CNAME target is theirs, or the record is removed")
+        if tid == "dns-zone-transfer":
+            return ("dig AXFR %s @<nameserver named in the finding>" % _q(name), "every authoritative nameserver refuses the transfer")
+        if tid.startswith("dmarc-"):
+            return ("dig +short TXT %s" % _q("_dmarc." + name), "a DMARC record with p=quarantine or p=reject is published")
+        if tid.startswith("spf-"):
+            return ("dig +short TXT %s" % _q(name), "exactly one SPF record is published, ending in -all or ~all")
+        if tid.startswith("dkim-"):
+            return ("dig +short TXT %s" % _q("<selector>._domainkey." + name),
+                    "the client confirms the DKIM selector in use and its record is published")
+        _c = runnable(inst.get("cmd"), src, host, port)
+        return (_c or "dig +short TXT %s" % _q(name), "the record is published as the remediation describes")
+    if src in NUCLEI_SOURCES and tid:
+        return ("nuclei -id %s -u %s" % (_q(tid), _q(_url_or(t, host, port))),
+                "the default credentials are rejected" if src == "default-login" else "the check no longer matches")
+    if src == "cms-scan":
+        return (runnable(inst.get("cmd"), src, host, port), "the component is updated past the fixed version or removed"
+                if "user-enum" not in tid else "user names can no longer be listed anonymously")
+    _c = runnable(inst.get("cmd"), src, host, port)
+    if _c:
+        return (_c, "the command no longer returns what the evidence file shows (access refused or service not reachable)")
+    if src in ("net-check", "svc-check", "udp-service") and host and port:
+        return ("nmap -Pn %s-sV -p %s %s" % ("-sU " if src == "udp-service" else "", _q(port), _q(host)),
+                "the service is no longer reachable, or a re-run of the %s check no longer reports it" % SOURCE_LABEL.get(src, src))
+    return ("", "a re-run of the %s check no longer reports it" % SOURCE_LABEL.get(src, src or "same"))
+
+# Findings still to confirm before the report goes out, and the closure tracker.
+verify_queue = []
+for _s in SEV_ORDER:
+    for _g in fgroups[_s]:
+        for _i in _g["affected"]:
+            if _i["v"] in UNCONFIRMED or verdict_info(_i["v"])[2]:
+                verify_queue.append((_s, _g, _i, verdict_info(_i["v"])[2]))
+_conf_counts = {}
+for _s in SEV_ORDER:
+    for _g in fgroups[_s]:
+        for _i in _g["affected"]:
+            _lv = verdict_info(_i["v"])[0]
+            _conf_counts[_lv] = _conf_counts.get(_lv, 0) + 1
+if _conf_counts:
+    _co = ["%d %s" % (_conf_counts[k], k.lower()) for k in ("Confirmed", "Observed", "Unverified", "Not reproduced") if _conf_counts.get(k)]
+    coverage_notes.append(("Finding confidence", ", ".join(_co) + "." + (
+        " %d instance(s) await confirmation (listed under \"Findings awaiting confirmation\")."
+        % len(verify_queue) if verify_queue else " Nothing is waiting for manual confirmation.")))
+
+def write_tracker():
+    exd = os.path.join(summary_dir, "exports")
+    rows = []
+    for s_ in SEV_ORDER:
+        for g in fgroups[s_]:
+            for inst in g["affected"]:
+                lvl, meaning, step = verdict_info(inst["v"])
+                cmd, closed = retest(g, inst)
+                rows.append([inst.get("fid", ""), s_, g["name"], g["tid"], inst.get("target") or inst["m"], inst["v"], lvl,
+                             "no" if inst["v"] in UNCONFIRMED or s_ in ("info", "unknown") else "yes",
+                             step, (g.get("fix") or "").replace("\n", " "), cmd, closed, "Open", "", "", ""])
+    if not rows: return ""
+    try:
+        import csv
+        os.makedirs(exd, exist_ok=True)
+        with open(os.path.join(exd, "closure-tracker.csv"), "w", newline="") as fh:
+            cw = csv.writer(fh)
+            cw.writerow(["finding_id", "severity", "finding", "template", "target", "verdict", "confidence", "counts_in_rating",
+                         "to_confirm", "remediation", "retest_command", "closed_when", "status", "owner", "due", "notes"])
+            for r in rows:
+                cw.writerow([("'" + c) if isinstance(c, str) and c[:1] in ("=", "+", "-", "@") else c for c in r])
+        return "closure-tracker.csv"
+    except Exception as ex:
+        sys.stderr.write("report: closure tracker: %s\n" % ex); return ""
 
 # ---- per-host findings rollup -------------------------------------------
 # Index main-scope findings by their host so the Hosts section can show, at a
@@ -418,7 +605,7 @@ def build_method():
         steps.append(("Referenced hosts", "host names found in the scanned sites' JavaScript, root HTML, Content-Security-Policy, redirect and CORS headers and crawl URLs were compared with the scope; names not in scope were classified as client-related, cloud resource, internal-name leak or third-party (common vendors dropped). Built offline from saved responses; none of these hosts was contacted."))
     if on("subdomains"):
         steps.append(("Subdomain discovery", "passive enumeration of the seed domain(s); only subdomains resolving into scope were web-scanned. Out-of-scope names were never contacted beyond DNS."))
-    steps.append(("Reporting", "findings were de-duplicated to a stable fingerprint (rule + host + path/params), bundled with their evidence (request/response, matcher output, screenshot), and compared against the previous run for this client (New / Still observed / No longer observed)."))
+    steps.append(("Reporting", "findings were de-duplicated to a stable fingerprint (rule + host + path/params), bundled with their evidence (request/response, matcher output, screenshot), and compared against the previous run for this client (New / Still observed / No longer observed). Each finding states its confidence (from the recorded verdict), why it has its rating, the fix, a retest command and what counts as closed; unconfirmed findings are listed under Findings awaiting confirmation, and every instance is in exports/closure-tracker.csv for remediation tracking."))
     return steps
 METHOD = build_method()
 
@@ -464,6 +651,7 @@ if dj and os.path.isfile(dj):
     except Exception: diff = None
 DIFF_TITLE = {"hosts": "Hosts", "services": "Open services", "web": "Web services", "findings": "nuclei findings", "checks": "TLS & header checks"}
 excl_note = E("REPORT_EXCL", "")
+write_tracker()
 exports = sorted(os.path.basename(x) for x in glob.glob(os.path.join(summary_dir, "exports", "*")))
 
 # ---- gowitness screenshots ----------------------------------------------
@@ -681,8 +869,21 @@ def md_groups(groups, counts, show_verdict, hlevel="###"):
             w(" · ".join(meta_))
             w("")
             if g["desc"]: w("**Description.** " + g["desc"].replace("\n", " ")); w("")
+            if g.get("affected") and "src" in g:
+                _cl, _todo = confidence_line(g)
+                w("**Confidence.** " + md_escape(_cl) + ((" **To confirm:** " + md_escape(_todo)) if _todo else "")); w("")
+                w("**Why this rating.** " + md_escape(rating_line(g, s))); w("")
             w("**Remediation.** " + (g["fix"].replace("\n", " ") if g["fix"] else "_No remediation text in the template; see the references, and patch, reconfigure or remove the affected component._"))
             w("")
+            if g.get("affected") and "src" in g:
+                _rt = [retest(g, i) for i in g["affected"]]
+                _cmds = [c for c, _ in _rt if c]
+                w("**To close.** Closed when %s." % md_escape(_rt[0][1]) + (" Retest:" if _cmds else " Re-run the same check after the fix."))
+                w("")
+                if _cmds:
+                    w("```bash"); [w(c) for c in _cmds[:5]]; w("```")
+                    if len(_cmds) > 5: w("_%d more retest command(s) in `exports/closure-tracker.csv`._" % (len(_cmds) - 5))
+                    w("")
             if g["refs"]:
                 w("**References:** " + " · ".join(g["refs"])); w("")
             w("**Affected (%d):**" % len(g["affected"]))
@@ -1002,6 +1203,19 @@ else:
         w("")
     md_groups(fgroups, fcounts, bool(vcounts))
 
+if verify_queue:
+    w("## Findings awaiting confirmation")
+    w("")
+    w("These findings are not established yet: the check matched on a version only, could not decide, did not reproduce, or found a secret that was not tested live. They remain in the findings above. Except for unverified secrets (a leaked key is treated as a risk until shown otherwise), they do not set the overall rating. Each needs the step shown before it is treated as established or dropped.")
+    w("")
+    w("| Severity | Finding | Target | Verdict | What to do |")
+    w("|---|---|---|---|---|")
+    for _s, _g, _i, _step in verify_queue[:300]:
+        w("| %s | %s | %s | %s | %s |" % (_s, md_escape(_g["name"]), md_escape(_i.get("target") or _i["m"]), md_escape(_i["v"]), md_escape(_step)))
+    if len(verify_queue) > 300: w("")
+    if len(verify_queue) > 300: w("_… %d more in `exports/closure-tracker.csv` (confidence column)._" % (len(verify_queue) - 300))
+    w("")
+
 w("## TLS & security headers")
 w("")
 if tls_overlaps:
@@ -1172,7 +1386,18 @@ def h_groups(groups, counts, show_verdict):
             if g["cwe"]: kv.append(("CWE", h(g["cwe"])))
             a("<p class='muted'>%s</p>" % " · ".join("%s: %s" % (k, v) for k, v in kv))
             if g["desc"]: a("<p><b>Description.</b> %s</p>" % h(g["desc"]))
+            if g.get("affected") and "src" in g:
+                _cl, _todo = confidence_line(g)
+                a("<p><b>Confidence.</b> %s%s</p>" % (h(_cl), (" <b>To confirm:</b> " + h(_todo)) if _todo else ""))
+                a("<p><b>Why this rating.</b> %s</p>" % h(rating_line(g, s)))
             a("<p><b>Remediation.</b> %s</p>" % (h(g["fix"]) if g["fix"] else "<span class='muted'>No remediation text in the template; see the references, and patch, reconfigure or remove the affected component.</span>"))
+            if g.get("affected") and "src" in g:
+                _rt = [retest(g, i) for i in g["affected"]]
+                _cmds = [c for c, _ in _rt if c]
+                a("<p><b>To close.</b> Closed when %s.%s</p>" % (h(_rt[0][1]), " Retest:" if _cmds else " Re-run the same check after the fix."))
+                if _cmds:
+                    a("<pre>%s</pre>" % h("\n".join(_cmds[:5])))
+                    if len(_cmds) > 5: a("<p class='muted'>%d more retest command(s) in exports/closure-tracker.csv.</p>" % (len(_cmds) - 5))
             if g["refs"]:
                 a("<p><b>References.</b> %s</p>" % " · ".join("<a href='%s'>%s</a>" % (h(r), h(r)) for r in g["refs"]))
             # evidence gallery for this group's instances (screenshots, if any)
@@ -1597,6 +1822,15 @@ else:
         a("</p><p class='muted'>confirmed = critical/high reproduced by a second nuclei run · needs manual check = matched on a version number only · "
           "not reproduced = critical/high that did not hit again (possible false positive) · detected = single pass, not re-checked.</p>")
     h_groups(fgroups, fcounts, bool(vcounts))
+
+if verify_queue:
+    a("<h2>Findings awaiting confirmation</h2>")
+    a("<p class='muted'>These findings are not established yet: the check matched on a version only, could not decide, did not reproduce, or found a secret that was not tested live. They remain in the findings above. Except for unverified secrets (a leaked key is treated as a risk until shown otherwise), they do not set the overall rating. Each needs the step shown before it is treated as established or dropped.</p>")
+    a("<table><tr><th>Severity</th><th>Finding</th><th>Target</th><th>Verdict</th><th>What to do</th></tr>")
+    for _s, _g, _i, _step in verify_queue[:300]:
+        a("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (pill(_s), h(_g["name"]), h(_i.get("target") or _i["m"]), h(_i["v"]), h(_step)))
+    a("</table>")
+    if len(verify_queue) > 300: a("<p class='muted'>… %d more in exports/closure-tracker.csv.</p>" % (len(verify_queue) - 300))
 
 a("<h2>TLS &amp; security headers</h2>")
 if tls_overlaps:

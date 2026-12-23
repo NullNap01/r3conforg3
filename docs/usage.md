@@ -709,6 +709,16 @@ bash r3conforg3.sh -c acme --profile external --targets ips.txt --owner "Acme Lt
 - `--owner-check off` skips it; `--owner-check on` turns it on for the internal
   profile (only public addresses are looked up). Results: `<summary>/ownership.tsv`.
 
+### Finding confidence and closure (v4.20)
+
+Every finding in the report says how sure the result is (confirmed, observed or
+unverified, with the step to confirm it), why it has its rating, what counts as
+fixed, and a retest command per affected target. Unconfirmed instances are
+collected under **Findings awaiting confirmation**: resolve those before
+sending the report. `exports/closure-tracker.csv` is a ready remediation
+tracker for the client. To add this to a report from an older run, use
+`--resume --force summary`.
+
 ### Referenced hosts not in scope (v4.19)
 
 The report also lists host names the scanned sites **refer to** but that are not

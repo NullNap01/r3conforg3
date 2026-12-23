@@ -709,4 +709,15 @@ bash r3conforg3.sh -c acme --profile external --targets ips.txt --owner "Acme Lt
 - `--owner-check off` skips it; `--owner-check on` turns it on for the internal
   profile (only public addresses are looked up). Results: `<summary>/ownership.tsv`.
 
+### Referenced hosts not in scope (v4.19)
+
+The report also lists host names the scanned sites **refer to** but that are not
+in scope: backends named in their JavaScript, domains in their
+Content-Security-Policy, redirect targets and CORS origins. They are grouped as
+internal-name leaks, client-related, cloud resources (marked when named after
+the client) and third-party; common vendors are left out. Nothing is contacted:
+the list is built from responses the scan already saved, and none of these
+hosts is scanned. Confirm with the client before adding any to scope. The JS
+part needs the JS sweep (off in `quick` and `stealth`); headers are always used.
+
 For credential use, crawler behavior, and stage-specific limitations, see the [technical reference](reference.md#cautions). For `key.config` and NVD, see [reporting](reporting.md#optional-online-cve-correlation).

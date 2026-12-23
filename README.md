@@ -20,7 +20,7 @@ terminal dashboard.
 
 Keep the project files together on the scanner: the engine loads its helper
 modules (`facts.py`, `report.py`, `js_secrets.py`, `webdepth.py`,
-`ownership.py`, `stage_reports.py`) and `assets/` from its own directory, so deploy the folder,
+`ownership.py`, `hostleads.py`, `stage_reports.py`) and `assets/` from its own directory, so deploy the folder,
 not `r3conforg3.sh` alone. Both profiles select the first physical interface with a usable
 local IP by default and skip loopback. Use `--interface <name>` to choose a
 specific interface. The engine requests SYN mode and passes the interface and

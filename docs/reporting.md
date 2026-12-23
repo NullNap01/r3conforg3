@@ -15,6 +15,14 @@ client report in `<outdir>/<client>_<ts>/<client>_summary_<ts>/`:
   organisation listed first. The executive summary carries a one-line count.
   The raw result is `ownership.tsv`.
 
+- **Referenced hosts not in scope** (v4.19): host names the scanned sites refer
+  to in their JavaScript, page HTML, CSP, redirect and CORS headers that are not
+  in the scan's scope, classified as internal-name leaks, client-related, cloud
+  resources (marked when named after the client) or third-party. Common vendors
+  are left out. Built from saved responses; none of these hosts is contacted or
+  scanned. They are leads to confirm with the client. The raw list is
+  `host_leads.tsv`; rebuild it for an older scan with `--resume --force summary`.
+
 - `stages/analyst-queue.md` and `stages/analyst-queue.csv` — a service playbook
   queue built from saved Nmap and UDP evidence. It groups endpoints into
   **Validate**, **Review**, and **Remediate** without changing findings totals.
@@ -251,6 +259,7 @@ timestamp (`<ts>` = `YYYYmmdd_HHMMSS`):
                              run.log, manifest.txt, scanner-source.tsv,
                              run-outcome.json (early exits),
                              ownership.tsv (v4.18 target-ownership check),
+                             host_leads.tsv (v4.19 referenced hosts not in scope),
                              diff.md, diff.json, facts.json, stages/,
                              exports/ (hosts, services, web, findings, checks,
                              changes .csv + <client>_<ts>.xlsx)

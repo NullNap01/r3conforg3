@@ -8,6 +8,7 @@ Stage behavior, evidence sources, and operating constraints for R3conForg3.
 
 | Stage | Tool | What it does |
 |-------|------|--------------|
+| 5 | **hostleads.py** | *Referenced-host leads* (v4.19, report time, offline). Host names found in the scanned sites' JavaScript, root HTML, CSP / redirect / CORS headers and crawl URLs that are not in scope, classified internal-name leak / client-related / cloud resource / third-party; common vendors dropped. Never contacted or scanned — listed for the client to confirm. |
 | O | **RDAP** / **whois** | *Target ownership* (v4.18, `--owner-check`, **ON external**, off internal). Before any packet is sent, each public target address (and each address a hostname target resolves to) is looked up in the regional registries — the targets are not contacted. Classified client (matches `--owner`), CDN/cloud/hosting, other organisation, not compared, lookup failed or private. Warnings + a report section; `strict` stops the run on another organisation or a failed lookup. |
 | 0 | **nmap** + **naabu** | *Discovery + port + service scan* (3 phases, see below): nmap host discovery → **naabu** TCP port discovery by default → nmap service scan per port-set group. Produces the deep-scan XML the rest of the pipeline consumes. Skipped if you pass `-i <xml>`. |
 | 1 | **parse** | Builds an `ip:port` target list from open TCP and UDP endpoints on eligible hosts. Applies exclusions and reports invalid open port records. |

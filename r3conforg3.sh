@@ -59,7 +59,7 @@
 
 set -uo pipefail
 
-VERSION="4.18.0"
+VERSION="4.19.0"
 
 # Startup trace (set by r3conforg3_tui.sh, or by hand: R3CONFORG3_TRACE=/tmp/t.log).
 # Traces only the setup phase, up to the "Client:" line, so a slow or stuck
@@ -4053,6 +4053,7 @@ if [ "$SHOW_PLAN" -eq 1 ]; then
   printf '    %s  DNS/email + takeover checks%s\n' "$(_on $_dn)" "$([ "${SUBS_ENABLED:-0}" -eq 1 ] || echo ' — external + --domains only')"
   printf '    %s  cloud bucket checks%s\n' "$(_on $_bk)" "$([ "${SUBS_ENABLED:-0}" -eq 1 ] || echo ' — external + --domains only')"
   printf '    %s  NVD CVE lookups\n' "$(_on "$NVD_CVES")"
+  printf '    %s  referenced-host leads (offline, from saved JS / headers; never scanned)\n' "$(_on $((1 - SKIP_SUMMARY)))"
   printf '    %s  report\n' "$(_on $((1 - SKIP_SUMMARY)))"
   exit 0
 fi
@@ -4261,6 +4262,7 @@ JS_FILES_DIR="$JS_DIR/jsfiles"
 JS_CLUSTERS="$JS_DIR/clusters.tsv"
 JS_ENDPOINTS="$JS_DIR/endpoints.txt"
 OWNER_TSV="$SUMMARY_DIR/ownership.tsv"     # v4.18 target-ownership results
+HOST_LEADS_TSV="$SUMMARY_DIR/host_leads.tsv"   # v4.19 referenced hosts not in scope
 JS_URLS_TSV="$JS_DIR/jsurls.tsv"
 JS_FILEMAP="$JS_DIR/filemap.tsv"
 JS_TH_JSON="$JS_DIR/trufflehog.json"
@@ -7858,6 +7860,34 @@ client_reports_current() {
   }
 }
 
+# v4.19 referenced-host leads: host names the scanned sites refer to (JS code,
+# root HTML, CSP / redirect / CORS headers, crawl URLs) that are NOT in scope.
+# Offline: built from files this run already saved; nothing is contacted. The
+# report lists them for the client to confirm — they are never scanned.
+build_host_leads() {
+  rm -f "$HOST_LEADS_TSV"
+  if [ ! -r "$SCRIPT_DIR/hostleads.py" ]; then
+    warn "hostleads.py not found beside the engine — referenced-host leads not built."; return 0
+  fi
+  local _hlx="" _f _res
+  for _f in "${HTTPX_JSON:-}" "${HTTPX_SUBS_JSON:-}"; do [ -s "$_f" ] && _hlx="$_hlx$_f"$'\n'; done
+  _res="$(HL_OUT="$HOST_LEADS_TSV" HL_HTTPX="$_hlx" \
+    HL_JS_FILEMAP="$JS_FILEMAP" HL_JS_FILES_DIR="$JS_FILES_DIR" HL_BODYMAP="$JS_BODYMAP" \
+    HL_ENDPOINTS="$JS_ENDPOINTS" HL_TARGETS_FILE="${TARGETS_FILE:-}" HL_TARGETS="${POSITIONAL[*]:-}" \
+    HL_INSCOPE_HOSTS="$SUBS_INSCOPE_HOSTS" HL_DOMAINS="${DOMAINS[*]:-}" \
+    HL_CLIENT="$CLIENT"$'\n'"$CLIENT_DISPLAY" HL_EXCLUDE="${EXCL_LIST:-}" \
+    python3 -I "$SCRIPT_DIR/hostleads.py" 2>>"${RUN_LOG:-/dev/null}")" || {
+      warn "Referenced-host leads failed to build (see run.log)."; rm -f "$HOST_LEADS_TSV"; return 0; }
+  local _i _c _cl
+  _i="$(printf '%s' "$_res" | sed -n 's/.*internal=\([0-9]*\).*/\1/p')"
+  _c="$(printf '%s' "$_res" | sed -n 's/.*client=\([0-9]*\).*/\1/p')"
+  _cl="$(printf '%s' "$_res" | sed -n 's/.*cloud=\([0-9]*\).*/\1/p')"
+  ok "Referenced hosts not in scope: ${_c:-0} client-related, ${_cl:-0} cloud resource(s), ${_i:-0} internal name(s) leaked → $HOST_LEADS_TSV"
+  [ "${_c:-0}" -gt 0 ] || [ "${_cl:-0}" -gt 0 ] && info "Referenced hosts are leads only — none were scanned. Confirm with the client before adding any to scope."
+  logline "host leads: $_res"
+  return 0
+}
+
 if [ "$SKIP_SUMMARY" -eq 1 ]; then
   hdr "Stage 5 — report (SKIPPED)"
   warn "Consolidated report skipped (--skip-summary). Raw outputs are in the run folders."
@@ -7895,6 +7925,7 @@ else
   rm -f "$SUMMARY_DIR/.exports.out"
   _stages_rc=0
   build_stage_reports || _stages_rc=$?
+  build_host_leads
   info "Building report.md + report.html in $SUMMARY_DIR …"
   if [ ! -r "$SCRIPT_DIR/report.py" ]; then
     warn "report.py not found beside the engine ($SCRIPT_DIR) — report.md / report.html not built."
@@ -7941,6 +7972,7 @@ else
   REPORT_CONTENT_HITS="$CONTENT_HITS" \
   REPORT_CMS_INVENTORY="$CMS_INVENTORY" \
   REPORT_OWNERSHIP="$OWNER_TSV" \
+  REPORT_HOST_LEADS="$HOST_LEADS_TSV" \
   REPORT_OWNER_NAMES="$OWNER_NAMES" \
   REPORT_NMAP_PRIV="$NMAP_PRIV" \
   REPORT_NMAP_PRIV_SRC="$NMAP_PRIV_SRC" \

@@ -413,6 +413,9 @@ def build_method():
     _own_f = E("REPORT_OWNERSHIP", "")
     if _own_f and os.path.isfile(_own_f) and os.path.getsize(_own_f) > 0 and sum(1 for _ in open(_own_f, encoding="utf-8", errors="replace")) > 1:
         steps.append(("Target ownership", "before any packet was sent, each public target address was looked up in the regional internet registries (RDAP via the IANA bootstrap, whois as fallback) and classified as the client's, CDN/cloud/hosting space, or another organisation's. Registry queries only; the targets were not contacted."))
+    _hl_f = E("REPORT_HOST_LEADS", "")
+    if _hl_f and os.path.isfile(_hl_f) and sum(1 for _ in open(_hl_f, encoding="utf-8", errors="replace")) > 1:
+        steps.append(("Referenced hosts", "host names found in the scanned sites' JavaScript, root HTML, Content-Security-Policy, redirect and CORS headers and crawl URLs were compared with the scope; names not in scope were classified as client-related, cloud resource, internal-name leak or third-party (common vendors dropped). Built offline from saved responses; none of these hosts was contacted."))
     if on("subdomains"):
         steps.append(("Subdomain discovery", "passive enumeration of the seed domain(s); only subdomains resolving into scope were web-scanned. Out-of-scope names were never contacted beyond DNS."))
     steps.append(("Reporting", "findings were de-duplicated to a stable fingerprint (rule + host + path/params), bundled with their evidence (request/response, matcher output, screenshot), and compared against the previous run for this client (New / Still observed / No longer observed)."))
@@ -543,6 +546,30 @@ OWN_INTRO = ("Before scanning, each public target address was looked up in the r
                "An address registered to another organisation usually means a scope mistake or a stale DNS record.")
 def _own_who(r):
     return r[5] or r[4] or ""
+# ---- referenced hosts not in scope (v4.19) ------------------------------
+# host_leads.tsv: host, category, client_named, sources, count, first_seen, note
+HL_CAT = {"internal": "Internal name leaked", "client": "Client-related", "cloud": "Cloud resource",
+          "third-party": "Third-party"}
+HL_SRC = {"js": "JavaScript", "html": "page HTML", "csp": "CSP header", "redirect": "redirect",
+          "cors": "CORS header", "header": "response header", "crawl": "crawl"}
+hl_rows = [r for r in _read_tsv(E("REPORT_HOST_LEADS", ""), 7) if r[0] != "host" and r[1] in HL_CAT]
+hl_n = {c: sum(1 for r in hl_rows if r[1] == c) for c in HL_CAT}
+hl_main = [r for r in hl_rows if r[1] in ("internal", "client", "cloud")]
+hl_third = sorted([r for r in hl_rows if r[1] == "third-party"], key=lambda r: (-int(r[4] or 0), r[0]))
+HL_INTRO = ("Host names the scanned sites refer to, found in their JavaScript, page HTML, Content-Security-Policy, "
+            "redirect and CORS headers, that are NOT part of this scan's scope. They were collected from responses "
+            "the scan had already received; none of these hosts was contacted or scanned. Client-related names and "
+            "cloud resources named after the client are often unlisted assets (staging, legacy or partner systems): "
+            "confirm with the client whether they are theirs and whether they should be added to scope. "
+            "Common vendors (analytics, fonts, CDNs, payment, social media) are left out.")
+def _hl_src(r):
+    return ", ".join(HL_SRC.get(k, k) for k in r[3].split(",") if k)
+if hl_main or hl_third:
+    coverage_notes.append(("Referenced hosts not in scope",
+        "%d client-related, %d cloud resource(s), %d internal name(s) leaked, %d third-party%s." % (
+        hl_n["client"], hl_n["cloud"], hl_n["internal"], hl_n["third-party"],
+        " — see Referenced hosts" if hl_main else "")))
+
 if own_rows:
     _parts = ["%d %s" % (own_n[c], OWN_CLASS[c].lower()) for c in OWN_ORDER if own_n[c]]
     coverage_notes.append(("Target ownership",
@@ -872,6 +899,29 @@ if own_rows:
         w("")
         w("_%d more row(s) in `ownership.tsv`._" % (len(own_rows) - 300))
     w("")
+
+if hl_main or hl_third:
+    w("## Referenced hosts not in scope")
+    w("")
+    w(md_escape(HL_INTRO))
+    w("")
+    w("Summary: " + ", ".join("**%s** %d" % (HL_CAT[c], hl_n[c]) for c in HL_CAT if hl_n[c]) + ".")
+    w("")
+    if hl_main:
+        w("| Host | Type | Found in | Seen | First seen at | Note |")
+        w("|---|---|---|---|---|---|")
+        for r in hl_main[:200]:
+            w("| %s | %s | %s | %s | %s | %s |" % (md_escape(r[0]), md_escape(HL_CAT[r[1]]), md_escape(_hl_src(r)),
+              md_escape(r[4]), md_escape(r[5]), md_escape(r[6])))
+        if len(hl_main) > 200:
+            w("")
+            w("_%d more row(s) in `host_leads.tsv`._" % (len(hl_main) - 200))
+        w("")
+    if hl_third:
+        w("Third-party hosts referenced (most frequent first, not individually reviewed): " +
+          ", ".join("`%s`" % md_escape(r[0]) for r in hl_third[:25]) +
+          (" and %d more in `host_leads.tsv`." % (len(hl_third) - 25) if len(hl_third) > 25 else "."))
+        w("")
 
 if subs_on:
     w("## Subdomain discovery (external)")
@@ -1463,6 +1513,23 @@ if own_rows:
     a("</table>")
     if len(own_rows) > 300:
         a("<p class='muted'>%d more row(s) in <code>ownership.tsv</code>.</p>" % (len(own_rows) - 300))
+
+if hl_main or hl_third:
+    a("<h2>Referenced hosts not in scope</h2>")
+    a("<p class='muted'>%s</p>" % h(HL_INTRO))
+    a("<p>Summary: %s.</p>" % ", ".join("<b>%s</b> %d" % (h(HL_CAT[c]), hl_n[c]) for c in HL_CAT if hl_n[c]))
+    if hl_main:
+        a("<table><tr><th>Host</th><th>Type</th><th>Found in</th><th>Seen</th><th>First seen at</th><th>Note</th></tr>")
+        for r in hl_main[:200]:
+            a("<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+              h(r[0]), h(HL_CAT[r[1]]), h(_hl_src(r)), h(r[4]), h(r[5]), h(r[6])))
+        a("</table>")
+        if len(hl_main) > 200:
+            a("<p class='muted'>%d more row(s) in <code>host_leads.tsv</code>.</p>" % (len(hl_main) - 200))
+    if hl_third:
+        a("<p>Third-party hosts referenced (most frequent first, not individually reviewed): %s%s</p>" % (
+          ", ".join("<code>%s</code>" % h(r[0]) for r in hl_third[:25]),
+          (" and %d more in <code>host_leads.tsv</code>." % (len(hl_third) - 25)) if len(hl_third) > 25 else "."))
 
 if subs_on:
     a("<h2>Subdomain discovery (external)</h2>")
